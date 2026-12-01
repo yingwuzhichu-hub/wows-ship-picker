@@ -23,12 +23,22 @@ export function errorResponse(error) {
 }
 
 async function wgGet(env, path, query) {
-  if (!env.WG_APP_ID) throw new WgError(MISSING_APP_ID, 503);
+  const appId = env.WG_APP_ID?.trim();
+  if (!appId) throw new WgError(MISSING_APP_ID, 503);
   const url = new URL(path, `https://api.worldofwarships.${SUFFIXES[realmFor(env)]}`);
-  url.search = new URLSearchParams({ application_id: env.WG_APP_ID, ...query });
-  const response = await fetch(url, {
-    headers: { Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(7000),
-  });
+  url.search = new URLSearchParams({ application_id: appId, ...query });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let response;
+  try {
+    response = await fetch(url.toString(), {
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   if (!response.ok) throw new WgError(`WG 接口暂时不可用（HTTP ${response.status}）`);
   const payload = await response.json();
   if (payload.status !== 'ok') {
