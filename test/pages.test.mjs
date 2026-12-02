@@ -94,7 +94,7 @@ test('Pages 舰船图片代理返回原始图片并通过 waitUntil 写入边缘
   assert.equal(upstream.mock.callCount(), 1);
   const [target, options] = upstream.mock.calls[0].arguments;
   assert.equal(String(target), imageUrl);
-  assert.equal(options.redirect, 'error');
+  assert.equal(options.redirect, 'manual');
   assert.ok(options.signal instanceof AbortSignal);
   assert.deepEqual([...new Headers(options.headers)], [['accept', 'image/*']]);
   const other = await requestShipImage(imageUrl.replace('test.png', 'other.png'), promise => pending.push(promise));

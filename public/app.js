@@ -89,9 +89,11 @@ function shipImageCandidates(ship, thumb) {
 }
 
 function shipVisual(ship, thumb = false) {
-  const [primary, fallback] = shipImageCandidates(ship, thumb).map(raw => `/api/ship-image?u=${encodeURIComponent(raw)}`);
+  const rawUrls = shipImageCandidates(ship, thumb);
+  const proxyUrls = rawUrls.map(raw => `/api/ship-image?u=${encodeURIComponent(raw)}`);
+  const [primary, ...fallbacks] = [...proxyUrls, ...rawUrls];
   return `<div class="ship-visual ${thumb ? 'thumbnail' : ''}">${svg(ship.type)}${primary
-    ? `<img src="${esc(primary)}" ${fallback ? `data-fallback="${esc(fallback)}"` : ''} alt="" ${thumb ? 'loading="lazy"' : ''} decoding="async">` : ''}</div>`;
+    ? `<img src="${esc(primary)}" ${fallbacks.length ? `data-fallback="${esc(fallbacks.join(' '))}"` : ''} alt="" ${thumb ? 'loading="lazy"' : ''} decoding="async">` : ''}</div>`;
 }
 
 function syncLoadedImages(root = document) {
@@ -1176,10 +1178,11 @@ document.addEventListener('error', event => {
   const img = event.target;
   if (!img.matches?.('.ship-visual img')) return;
   img.parentElement.classList.remove('has-image');
-  const { fallback } = img.dataset;
-  if (fallback) {
-    delete img.dataset.fallback;
-    img.src = fallback;
+  const [next, ...rest] = (img.dataset.fallback ?? '').split(' ').filter(Boolean);
+  if (next) {
+    if (rest.length) img.dataset.fallback = rest.join(' ');
+    else delete img.dataset.fallback;
+    img.src = next;
   } else {
     img.remove();
   }

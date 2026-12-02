@@ -78,7 +78,7 @@ test('本地舰船图片代理返回原始图片和一天的缓存头', async t 
   assert.equal(upstream.mock.callCount(), 1);
   const [target, options] = upstream.mock.calls[0].arguments;
   assert.equal(String(target), imageUrl);
-  assert.equal(options.redirect, 'error');
+  assert.equal(options.redirect, 'manual');
   assert.ok(options.signal instanceof AbortSignal);
   assert.deepEqual([...new Headers(options.headers)], [['accept', 'image/*']]);
   const sharedModule = await request('/ship-image.mjs');
