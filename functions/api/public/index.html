@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#071019">
+  <title>港口随机抽船器</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <a class="brand" href="#solo" aria-label="港口随机抽船器，返回单人出击">
+        <svg class="brand-mark" viewBox="0 0 42 42" aria-hidden="true">
+          <circle cx="21" cy="21" r="15"/><circle cx="21" cy="21" r="11"/>
+          <path d="M21 2v10m0 18v10M2 21h10m18 0h10M21 15l4 10-4-2-4 2z"/>
+        </svg>
+        <span>港口随机抽船器</span>
+      </a>
+      <div class="header-meta">
+        <span id="realm" class="realm mono">ASIA</span>
+        <button id="catalog-status" class="status-button" type="button" data-action="catalog-refresh" title="点击刷新百科"><i class="status-dot"></i>读取百科</button>
+      </div>
+      <nav class="tabs" aria-label="作战视图">
+        <a href="#solo" aria-current="page">单人出击</a>
+        <a href="#division">分舰队盲盒</a>
+        <a href="#port">港口与黑名单</a>
+      </nav>
+      <button id="commander" class="commander" type="button" data-action="open-accounts">
+        <span class="commander-icon" aria-hidden="true">＋</span>
+        <span class="commander-copy"><strong>账号与队友管理</strong><small>添加指挥官</small></span>
+        <span aria-hidden="true">⌄</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <p id="share-status" class="notice-line" role="status" hidden></p>
+    <div class="view-head">
+      <div>
+        <p id="view-kicker" class="kicker mono">SOLO SORTIE</p>
+        <h1 id="view-title">单人出击</h1>
+      </div>
+      <div id="view-summary" class="view-summary"></div>
+    </div>
+    <section id="solo-view" class="solo-layout" aria-label="单人出击">
+      <aside id="solo-filters" class="panel controls" aria-label="筛选控制台"></aside>
+      <div class="solo-main">
+        <section id="solo-stage" class="panel stage framed" aria-label="单人抽船舞台"></section>
+        <section id="history-panel" class="panel history" aria-label="本轮出击记录"></section>
+      </div>
+    </section>
+    <section id="division-view" class="division-layout" aria-label="分舰队盲盒" hidden>
+      <section id="division-roster" class="panel" aria-label="成员编组"></section>
+      <div class="division-work">
+        <aside id="division-filters" class="panel controls" aria-label="分舰队筛选"></aside>
+        <div class="division-main">
+          <section id="division-stage" class="panel stage framed" aria-label="分舰队抽船舞台"></section>
+          <section id="division-history" class="panel history" aria-label="本轮分舰队战绩"></section>
+        </div>
+      </div>
+    </section>
+    <section id="port-view" class="panel port" aria-label="港口与黑名单" hidden>
+      <div id="port-controls"></div>
+      <div id="port-list"></div>
+    </section>
+  </main>
+
+  <dialog id="accounts-dialog" class="dialog accounts" aria-labelledby="accounts-title">
+    <header class="dialog-head">
+      <h2 id="accounts-title">账号与队友管理</h2>
+      <form method="dialog"><button class="icon-button" aria-label="关闭账号管理">×</button></form>
+    </header>
+    <div class="dialog-body">
+      <div class="account-methods">
+        <section class="account-method nickname-method">
+          <h3><label for="nickname">亚服昵称快速导入（免登录）</label></h3>
+          <p>从 WG 公开战绩同步历史出战船只。</p>
+          <input id="nickname" type="search" placeholder="输入至少 3 个字符" autocomplete="off" maxlength="24" aria-controls="nickname-results" disabled>
+          <div id="nickname-results" class="search-results" aria-live="polite"></div>
+        </section>
+        <details id="wg-login" class="account-method" hidden>
+          <summary>高级：本地 WG 官方登录（精确港口）</summary>
+          <p>精确同步当前港口，授权最长 14 天。</p>
+          <a class="button" href="/api/auth/login">WG 账号登录（精确港口）</a>
+        </details>
+      </div>
+      <p id="storage-warning" class="notice-line" role="status" hidden>浏览器存储不可用，当前档案仅保存在本页。关闭前可导出 JSON。</p>
+      <div class="saved-head"><h3>已保存档案</h3><span id="saved-count" class="mono muted"></span></div>
+      <div id="account-list"></div>
+    </div>
+    <footer class="dialog-foot">
+      <button type="button" data-action="demo-load">载入示例舰队</button>
+      <button id="remove-demo" type="button" class="danger" data-action="demo-remove" hidden>移除示例舰队</button>
+      <button type="button" data-action="share-copy">复制小队分享链接</button>
+      <button type="button" data-action="backup-export">导出 JSON</button>
+      <button type="button" data-action="import-open">导入小队分享码/JSON</button>
+    </footer>
+  </dialog>
+
+  <dialog id="import-dialog" class="dialog" aria-labelledby="import-title">
+    <header class="dialog-head">
+      <h2 id="import-title">导入小队分享码/JSON</h2>
+      <form method="dialog"><button class="icon-button" aria-label="关闭导入">×</button></form>
+    </header>
+    <form id="share-form" class="dialog-body">
+      <label class="sr-only" for="share-input">小队分享链接或分享码</label>
+      <input id="share-input" type="text" placeholder="粘贴小队分享链接或分享码" autocomplete="off" required>
+      <div class="search-results"><button type="submit" class="gold">同步小队成员</button></div>
+    </form>
+    <footer class="dialog-foot">
+      <button type="button" data-action="backup-import">选择 JSON 备份</button>
+      <input id="backup-file" type="file" accept=".json,application/json" hidden>
+    </footer>
+  </dialog>
+
+  <dialog id="share-link-dialog" class="dialog" aria-labelledby="share-link-title">
+    <header class="dialog-head">
+      <h2 id="share-link-title">复制小队分享链接</h2>
+      <form method="dialog"><button class="icon-button" aria-label="关闭分享">×</button></form>
+    </header>
+    <div class="dialog-body">
+      <input id="share-link" type="text" aria-label="小队分享链接" readonly>
+    </div>
+  </dialog>
+
+  <dialog id="weights-dialog" class="dialog" aria-labelledby="weights-title">
+    <header class="dialog-head">
+      <h2 id="weights-title">候选池权重</h2>
+      <form method="dialog"><button class="icon-button" aria-label="关闭候选池">×</button></form>
+    </header>
+    <div class="dialog-body" id="weights-content"></div>
+  </dialog>
+
+  <dialog id="ships-dialog" class="dialog" aria-labelledby="ships-title">
+    <header class="dialog-head">
+      <h2 id="ships-title">从百科手动添加战舰</h2>
+      <form method="dialog"><button class="icon-button" aria-label="关闭添加战舰">×</button></form>
+    </header>
+    <div class="dialog-body">
+      <label class="sr-only" for="manual-search">搜索船名</label>
+      <input id="manual-search" type="search" placeholder="搜索船名或舰船 ID" autocomplete="off">
+      <div id="manual-results" class="search-results"></div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript>请启用 JavaScript 后打开港口随机抽船器。</noscript>
+</body>
+</html>
