@@ -7,7 +7,7 @@ import { createApp } from '../server.mjs';
 import { createWgClient, HIDDEN_STATS, WgError } from '../src/wg-api.mjs';
 import demoCatalog from '../public/demo-ships.json' with { type: 'json' };
 
-async function setup(t, overrides = {}) {
+async function setup(t, overrides = {}, fetchImpl) {
   const dataDir = await mkdtemp(join(tmpdir(), 'wows-picker-test-'));
   const app = await createApp({
     root: new URL('../', import.meta.url), dataDir, realm: 'asia', appId: 'mock-app-id',
@@ -15,7 +15,7 @@ async function setup(t, overrides = {}) {
     encyclopedia: async () => { throw new WgError('离线', 502); },
     loginUrl: callback => 'https://api.worldoftanks.asia/wot/auth/login/?' + new URLSearchParams({ redirect_uri: callback }),
     ...overrides,
-  });
+  }, fetchImpl);
   await new Promise(resolve => app.server.listen(0, 'localhost', resolve));
   t.after(async () => {
     await new Promise(resolve => app.server.close(resolve));
@@ -32,6 +32,76 @@ async function setup(t, overrides = {}) {
   };
   return { request, api, dataDir };
 }
+
+const imageUrl = 'https://cdn.wargaming.net/wows/ships/test.WEBP';
+const imagePath = rawUrl => `/api/ship-image?u=${encodeURIComponent(rawUrl)}`;
+const imageBytes = Uint8Array.of(82, 73, 70, 70, 0, 255);
+
+test('本地舰船图片代理拒绝白名单之外的 URL', async t => {
+  const upstream = t.mock.fn(() => assert.fail('意外请求上游'));
+  const { request } = await setup(t, {}, upstream);
+  for (const path of [
+    '/api/ship-image',
+    ...[
+      'https://cdn.wargaming.net.example.com/wows/test.webp',
+      'http://cdn.wargaming.net/wows/test.webp',
+      `${imageUrl}?source=test`,
+      'https://cdn.wargaming.net:8443/wows/test.webp',
+      'https://name@cdn.wargaming.net/wows/test.webp',
+      'https://cdn.wargaming.net/wows/test.html',
+      'https://cdn.wargaming.net/outside/../wows/test.webp',
+      'https://cdn.wargaming.net/wows/%2e./test.webp',
+    ].map(imagePath),
+  ]) {
+    const response = await request(path);
+    assert.equal(response.status, 400, path);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal((await response.json()).ok, false);
+  }
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
+test('本地舰船图片代理返回原始图片和一天的缓存头', async t => {
+  const upstream = t.mock.fn(async () => new Response(imageBytes, {
+    headers: { 'Content-Type': 'image/webp', 'Set-Cookie': 'upstream=test' },
+  }));
+  const { request } = await setup(t, {}, upstream);
+  const response = await request(imagePath(imageUrl), 'GET', undefined, {
+    Cookie: 'session=test', Authorization: 'Bearer test',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Type'), 'image/webp');
+  assert.equal(response.headers.get('Cache-Control'), 'public, max-age=86400');
+  assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.equal(response.headers.has('Set-Cookie'), false);
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), imageBytes);
+  assert.equal(upstream.mock.callCount(), 1);
+  const [target, options] = upstream.mock.calls[0].arguments;
+  assert.equal(String(target), imageUrl);
+  assert.equal(options.redirect, 'error');
+  assert.ok(options.signal instanceof AbortSignal);
+  assert.deepEqual([...new Headers(options.headers)], [['accept', 'image/*']]);
+  const sharedModule = await request('/ship-image.mjs');
+  assert.equal(sharedModule.status, 200);
+  assert.match(sharedModule.headers.get('Content-Type'), /^text\/javascript\b/);
+});
+
+test('本地舰船图片代理将非图片和上游错误返回为不可缓存的 502', async t => {
+  const responses = [
+    () => Response.json({ error: 'wrong format' }),
+    () => new Response(imageBytes, { status: 503, headers: { 'Content-Type': 'image/webp' } }),
+    () => { throw new Error('upstream disconnected'); },
+  ];
+  const upstream = t.mock.fn(async () => responses.shift()());
+  const { request } = await setup(t, {}, upstream);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const response = await request(imagePath(imageUrl));
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal((await response.json()).ok, false);
+  }
+  assert.equal(upstream.mock.callCount(), 3);
+});
 
 test('离线流程，确认的原子性、并发与重试，撤销、备份及示例移除', async t => {
   const { request, api, dataDir } = await setup(t);

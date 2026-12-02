@@ -4,6 +4,7 @@ import {
 } from './picker-engine.mjs';
 import { createClientStore, requestJson } from './client-store.js';
 import { decodeShare, encodeShare } from './share.js';
+import { parseShipImageUrl } from './ship-image.mjs';
 
 const $ = selector => document.querySelector(selector);
 const typeKeys = Object.keys(TYPES);
@@ -15,11 +16,11 @@ const viewTitles = {
   port: ['PORT ROSTER', '港口与黑名单'],
 };
 const silhouettes = {
-  Destroyer: '<path fill="currentColor" d="M12 2 22 20l-10-4-10 4Z"/>',
-  Cruiser: '<path fill="currentColor" d="M3 4h18l-2 12-7 6-7-6Zm4 12 1.4 1.3L18 7.7l-1.4-1.4Z" fill-rule="evenodd"/>',
-  Battleship: '<path fill="currentColor" d="M2 3h20l-2 13-8 7-8-7Zm4 12 1.3 1.4 9-9-1.3-1.4Zm3 3 1.4 1.3 9-9L18 9Z" fill-rule="evenodd"/>',
-  AirCarrier: '<path fill="currentColor" d="M3 10h13V6h4v4h3l-3 6H5l-3-3v-3Zm5 5h10v-1H8Z" fill-rule="evenodd"/><path d="M4 19h16" stroke="currentColor" stroke-width="1.5"/>',
-  Submarine: '<path fill="currentColor" d="M2 14c1-2 3-3 6-3a4 4 0 0 1 7-1c2-1 4 0 4 2h3v2c-2 3-5 4-10 4S4 17 2 14Z"/><path d="M2 21c3-2 6 2 9 0s6 2 11 0" fill="none" stroke="currentColor" stroke-width="1.4"/>',
+  Destroyer: '<path fill="currentColor" d="M2 7 L22 12 L2 17 Z"/>',
+  Cruiser: '<path fill="currentColor" d="M2 7H11.6L7.6 17H2ZM13.6 7H16.2L22 12L16.2 17H9.6Z"/>',
+  Battleship: '<path fill="currentColor" d="M2 7H9.4L5.6 17H2ZM11.2 7H13.6L9.8 17H7.4ZM15.4 7H16.4L22 12L16.4 17H11.6Z"/>',
+  AirCarrier: '<path fill="currentColor" d="M2 7H12.6V11.1H2ZM2 12.9H12.6V17H2ZM14.5 7H16.5L22 12L16.5 17H14.5Z"/>',
+  Submarine: '<path fill="currentColor" d="M2 7H4.4V17H2ZM6.4 8.2L22 12L6.4 15.8Z"/>',
   Anchor: '<path d="M12 8v13M8 11h8M3 14c0 4 3 7 9 7s9-3 9-7m-18 0 3 2m15-2-3 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="12" cy="5" r="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/>',
 };
 const defaultFilters = () => ({ tiers: null, types: null, nations: null, categories: null });
@@ -81,16 +82,22 @@ function modeBadge(player) {
   return `<span class="badge ${player.syncMode}"><i class="status-dot ${player.syncMode}"></i>${modes[player.syncMode]}</span>`;
 }
 
-function imageUrl(ship, thumb) {
+function shipImageCandidates(ship, thumb) {
   const images = ship.images ?? {};
   const urls = thumb ? [images.small, images.medium] : [images.large, images.medium, images.small];
-  return urls.find(url => typeof url === 'string' && /^https:\/\/[a-z\d.-]+\.(?:wgcdn\.co|wargaming\.net)\//i.test(url));
+  return [...new Set(urls.filter(url => parseShipImageUrl(url)))];
 }
 
 function shipVisual(ship, thumb = false) {
-  const url = imageUrl(ship, thumb);
-  return `<div class="ship-visual ${thumb ? 'thumbnail' : ''}">${svg(ship.type)}${url
-    ? `<img src="${esc(url)}" alt="" ${thumb ? 'loading="lazy"' : ''} decoding="async">` : ''}</div>`;
+  const [primary, fallback] = shipImageCandidates(ship, thumb).map(raw => `/api/ship-image?u=${encodeURIComponent(raw)}`);
+  return `<div class="ship-visual ${thumb ? 'thumbnail' : ''}">${svg(ship.type)}${primary
+    ? `<img src="${esc(primary)}" ${fallback ? `data-fallback="${esc(fallback)}"` : ''} alt="" ${thumb ? 'loading="lazy"' : ''} decoding="async">` : ''}</div>`;
+}
+
+function syncLoadedImages(root = document) {
+  for (const img of root.querySelectorAll('.ship-visual img')) {
+    if (img.complete && img.naturalWidth > 0) img.parentElement.classList.add('has-image');
+  }
 }
 
 function timeLabel(value) {
@@ -568,6 +575,7 @@ function renderPortRows() {
       ${button('上一页', 'port-page', `data-value="-1" ${state.portPage === 0 ? 'disabled' : ''}`)}
       <span class="mono">${state.portPage + 1} / ${pages}</span>
       ${button('下一页', 'port-page', `data-value="1" ${state.portPage + 1 === pages ? 'disabled' : ''}`)}</div>` : ''}`;
+  syncLoadedImages(panel);
 }
 
 function renderAccounts() {
@@ -638,6 +646,7 @@ function render() {
   }
   if ($('#accounts-dialog').open) renderAccounts();
   if ($('#weights-dialog').open) renderWeights();
+  syncLoadedImages();
 }
 
 function invalidateDraws() {
@@ -1164,7 +1173,16 @@ document.addEventListener('load', event => {
   if (event.target.matches?.('.ship-visual img')) event.target.parentElement.classList.add('has-image');
 }, true);
 document.addEventListener('error', event => {
-  if (event.target.matches?.('.ship-visual img')) event.target.remove();
+  const img = event.target;
+  if (!img.matches?.('.ship-visual img')) return;
+  img.parentElement.classList.remove('has-image');
+  const { fallback } = img.dataset;
+  if (fallback) {
+    delete img.dataset.fallback;
+    img.src = fallback;
+  } else {
+    img.remove();
+  }
 }, true);
 for (const dialog of document.querySelectorAll('dialog')) {
   dialog.addEventListener('close', () => {

@@ -6,7 +6,9 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readConfig } from './src/config.mjs';
 import { createWgClient, HIDDEN_STATS, NEED_REAUTH, parseAuthCallback, WgError } from './src/wg-api.mjs';
+import { fetchShipImage } from './src/wg-data.mjs';
 import { createStore } from './src/store.mjs';
+import { parseShipImageUrl } from './public/ship-image.mjs';
 import {
   accountId, assert, collectSharedStats, confirmSortie, DEMO_IDS, filtersFor, findPlayer, HttpError,
   importBackup, loadDemoPlayers, mergeSharedMembers, object, patchPlayerShip, publicPlayer,
@@ -22,6 +24,7 @@ const STATIC = {
   '/app.js': ['public/app.js', 'text/javascript'],
   '/picker-engine.mjs': ['public/picker-engine.mjs', 'text/javascript'],
   '/player-state.mjs': ['public/player-state.mjs', 'text/javascript'],
+  '/ship-image.mjs': ['public/ship-image.mjs', 'text/javascript'],
   '/client-store.js': ['public/client-store.js', 'text/javascript'],
   '/share.js': ['public/share.js', 'text/javascript'],
   '/demo-ships.json': ['public/demo-ships.json', 'application/json'],
@@ -53,7 +56,7 @@ function redirect(res, location, headers = {}) {
   res.end();
 }
 
-export async function createApp(config, wg = createWgClient(config)) {
+export async function createApp(config, wg = createWgClient(config), fetchImpl = fetch) {
   const store = await createStore(config.dataDir);
   let updatingCatalog;
   let catalogError = null;
@@ -113,6 +116,25 @@ export async function createApp(config, wg = createWgClient(config)) {
 
     if (method === 'GET' && path === '/api/health') {
       return json(res, { ok: true, mode: 'local', realm: config.realm, hasAppId: Boolean(config.appId) });
+    }
+    if (method === 'GET' && path === '/api/ship-image') {
+      const target = parseShipImageUrl(url.searchParams.get('u'));
+      assert(target, '舰船图片地址无效');
+      let upstream;
+      let bytes;
+      try {
+        upstream = await fetchShipImage(target, fetchImpl);
+        bytes = Buffer.from(await upstream.arrayBuffer());
+      } catch {
+        throw new WgError('未能加载 WG 舰船图片');
+      }
+      res.writeHead(200, {
+        'Content-Type': upstream.headers.get('Content-Type'),
+        'Content-Length': bytes.length,
+        'Cache-Control': 'public, max-age=86400',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+      });
+      return res.end(bytes);
     }
     if (method === 'GET' && path === '/api/bootstrap') {
       const { players, preferences, history } = store.state;

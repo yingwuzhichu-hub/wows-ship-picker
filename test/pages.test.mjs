@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { onRequestGet as health } from '../functions/api/health.js';
 import { onRequestGet as encyclopedia } from '../functions/api/encyclopedia.js';
+import { onRequestGet as shipImage } from '../functions/api/ship-image.js';
 import { onRequestGet as search } from '../functions/api/wg/search-player.js';
 import { onRequestGet as playerShips } from '../functions/api/wg/player-ships.js';
 import { normalizeShip } from '../src/wg-api.mjs';
 
 const APP = { WG_APP_ID: 'test-app-id' };
 
-function setup(t, upstream, withCache = true) {
-  const calls = [];
+function mockEdgeCache(t, withCache = true) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'caches');
   const entries = new Map();
   Object.defineProperty(globalThis, 'caches', { configurable: true, value: withCache ? { default: {
@@ -20,6 +20,12 @@ function setup(t, upstream, withCache = true) {
     if (original) Object.defineProperty(globalThis, 'caches', original);
     else delete globalThis.caches;
   });
+  return entries;
+}
+
+function setup(t, upstream, withCache = true) {
+  const calls = [];
+  const entries = mockEdgeCache(t, withCache);
   t.mock.method(globalThis, 'fetch', async input => {
     const url = input instanceof URL ? input : new URL(String(input));
     calls.push(url);
@@ -38,6 +44,92 @@ function setup(t, upstream, withCache = true) {
   }
   return { calls, run, entries };
 }
+
+const imageUrl = 'https://wows-gloss-icons.wgcdn.co/icons/vehicle/large/test.png';
+const imageBytes = Uint8Array.of(137, 80, 78, 71, 0, 255);
+
+function requestShipImage(rawUrl, waitUntil = () => {}) {
+  const request = new Request(`https://picker.pages.dev/api/ship-image?u=${encodeURIComponent(rawUrl)}`, {
+    headers: { Cookie: 'session=test', Authorization: 'Bearer test' },
+  });
+  return shipImage({ request, env: {}, waitUntil });
+}
+
+test('Pages 舰船图片代理拒绝白名单之外的 URL', async t => {
+  const upstream = t.mock.method(globalThis, 'fetch', () => assert.fail('意外请求上游'));
+  for (const rawUrl of [
+    '', 'https://example.com/icons/test.png', 'http://wows-gloss-icons.wgcdn.co/icons/test.png',
+    `${imageUrl}?source=test`, 'https://test:secret@wows-gloss-icons.wgcdn.co/icons/test.png',
+    'https://wows-gloss-icons.wgcdn.co:444/icons/test.png', 'https://wows-gloss-icons.wgcdn.co/other/test.png',
+    'https://wows-gloss-icons.wgcdn.co/icons/test.svg', 'https://wows-gloss-icons.wgcdn.co/icons/dir/../test.png',
+    'https://wows-gloss-icons.wgcdn.co/icons/dir/%2e%2e/test.png',
+  ]) {
+    const response = await requestShipImage(rawUrl);
+    assert.equal(response.status, 400, rawUrl);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal((await response.json()).ok, false);
+  }
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
+test('Pages 舰船图片代理返回原始图片并通过 waitUntil 写入边缘缓存', async t => {
+  mockEdgeCache(t);
+  const upstream = t.mock.method(globalThis, 'fetch', async () => new Response(imageBytes, {
+    headers: { 'Content-Type': 'image/png', 'Set-Cookie': 'upstream=test' },
+  }));
+  const pending = [];
+  const first = await requestShipImage(imageUrl, promise => pending.push(promise));
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  const equivalent = 'https://wows-gloss-icons.wgcdn.co:443/icons/vehicle/large/test.png';
+  const hit = await requestShipImage(equivalent, () => assert.fail('缓存命中后不应重新写入'));
+  for (const response of [first, hit]) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Content-Type'), 'image/png');
+    assert.equal(response.headers.get('Cache-Control'), 'public, max-age=2592000, immutable');
+    assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(response.headers.has('Set-Cookie'), false);
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), imageBytes);
+  }
+  assert.equal(upstream.mock.callCount(), 1);
+  const [target, options] = upstream.mock.calls[0].arguments;
+  assert.equal(String(target), imageUrl);
+  assert.equal(options.redirect, 'error');
+  assert.ok(options.signal instanceof AbortSignal);
+  assert.deepEqual([...new Headers(options.headers)], [['accept', 'image/*']]);
+  const other = await requestShipImage(imageUrl.replace('test.png', 'other.png'), promise => pending.push(promise));
+  assert.equal(upstream.mock.callCount(), 2);
+  assert.deepEqual(new Uint8Array(await other.arrayBuffer()), imageBytes);
+  await Promise.all(pending);
+});
+
+test('Pages 舰船图片代理拒绝非图片和上游错误且不写缓存', async t => {
+  const entries = mockEdgeCache(t);
+  const responses = [
+    () => new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } }),
+    () => new Response(imageBytes, { status: 404, headers: { 'Content-Type': 'image/png' } }),
+    () => { throw new Error('upstream disconnected'); },
+  ];
+  const upstream = t.mock.method(globalThis, 'fetch', async () => responses.shift()());
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const response = await requestShipImage(imageUrl, () => assert.fail('失败响应不应写入缓存'));
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal((await response.json()).ok, false);
+  }
+  assert.equal(entries.size, 0);
+  assert.equal(upstream.mock.callCount(), 3);
+});
+
+test('Pages 舰船图片代理可在没有边缘缓存时使用', async t => {
+  mockEdgeCache(t, false);
+  t.mock.method(globalThis, 'fetch', async () => new Response(imageBytes, {
+    headers: { 'Content-Type': 'image/png' },
+  }));
+  const response = await requestShipImage(imageUrl, () => assert.fail('无边缘缓存时无需写入'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), imageBytes);
+});
 
 test('Pages 健康检查、区服和缺少应用配置的错误', async t => {
   const { calls, run } = setup(t, () => assert.fail('意外请求 WG'));

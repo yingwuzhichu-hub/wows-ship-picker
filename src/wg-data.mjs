@@ -12,6 +12,19 @@ export class WgError extends Error {
   }
 }
 
+export async function fetchShipImage(targetUrl, fetchImpl = fetch) {
+  const response = await fetchImpl(targetUrl.href, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(8000),
+    headers: { Accept: 'image/*' },
+  });
+  if (!response.ok || !response.body || !/^image\//i.test(response.headers.get('Content-Type') ?? '')) {
+    await response.body?.cancel().catch(() => {});
+    throw new WgError('WG 未返回有效的舰船图片');
+  }
+  return response;
+}
+
 export function normalizeShip(row) {
   const name = row.name ?? String(row.ship_id);
   return {
