@@ -1,7 +1,7 @@
 import { classifyShip, TIERS } from './picker-engine.mjs';
 
 const SHIP_FIELDS = 'ship_id,name,tier,type,nation,is_premium,is_special,images';
-export const STATS_FIELDS = 'ship_id,pvp.battles,pve.battles';
+export const STATS_FIELDS = 'ship_id,pvp.battles,pvp.wins,pvp.damage_dealt,pvp.frags,pvp.survived_battles,pve.battles';
 
 export class WgError extends Error {
   constructor(message, status = 502, retry = false, needReauth = false) {
@@ -55,8 +55,13 @@ export function parseShipStats(reply, accountId, hiddenMessage) {
   if (rows === null || (Array.isArray(hidden) && hidden.map(String).includes(String(accountId)))) throw new WgError(hiddenMessage, 422);
   if (!Array.isArray(rows)) throw new WgError('未能读取该玩家的公开战绩，请核对亚服账号', 422);
   const valid = rows.filter(row => Number.isSafeInteger(row?.ship_id) && row.ship_id > 0);
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
   return {
     portShipIds: [...new Set(valid.map(row => row.ship_id))],
     shipBattles: Object.fromEntries(valid.map(row => [row.ship_id, (row.pvp?.battles ?? 0) + (row.pve?.battles ?? 0)])),
+    shipStats: Object.fromEntries(valid.map(({ ship_id, pvp }) => [ship_id, {
+      pvpBattles: count(pvp?.battles), wins: count(pvp?.wins), damage: count(pvp?.damage_dealt),
+      frags: count(pvp?.frags), survived: count(pvp?.survived_battles),
+    }])),
   };
 }

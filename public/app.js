@@ -1,6 +1,6 @@
 import {
   buildPool, CATEGORIES, commonTiers, decayMultiplier, DEFAULT_PREFERENCES,
-  NATIONS, ROMAN, shipIdsFor, TIERS, TYPES,
+  formatTier, MIXED_TIER, NATIONS, ROMAN, shipIdsFor, TIERS, TYPES,
 } from './picker-engine.mjs';
 import { createClientStore, requestJson } from './client-store.js';
 import { decodeShare, encodeShare } from './share.js';
@@ -28,7 +28,7 @@ const state = {
   preferences: { ...DEFAULT_PREFERENCES }, history: [], view: 'solo',
   active: null, portAccount: null, soloFilters: defaultFilters(), divisionFilters: defaultFilters(),
   selected: new Set(), memberTypes: new Map(), rosterInitialized: false, explicitTier: false,
-  rules: { maxCV: 1, maxSS: 1, noDuplicateShip: false },
+  rules: { maxCV: 1, maxSS: 1, noDuplicateShip: false, mixTenAndSuper: true },
   soloPick: null, divisionPick: null, pendingDraw: null,
   portTab: 'all', portQuery: '', portTier: '', portType: '', portPage: 0,
 };
@@ -40,6 +40,8 @@ let mutationPending = false;
 let preferenceRequest = Promise.resolve();
 let api = requestJson;
 let clientStore;
+const statsRefreshes = new Map();
+const numberLabel = new Intl.NumberFormat('zh-CN');
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
@@ -51,6 +53,10 @@ function svg(type) {
 
 function tierLabel(tier) {
   return `<span class="tier ${tier === 11 ? 'super' : ''}">${ROMAN[tier] ?? '–'}</span>`;
+}
+
+function bannerTierLabel(tier) {
+  return `TIER ${esc(formatTier(tier)).replace(ROMAN[11], tierLabel(11))}`;
 }
 
 function weightLabel(weight) {
@@ -277,6 +283,30 @@ function statsStrip(pick, full = false) {
     : `<span>可选 <strong class="mono">${pick.candidateCount}</strong> 艘</span>`}</div>`;
 }
 
+function formatShipStats(stats) {
+  if (!Number.isSafeInteger(stats?.pvpBattles) || stats.pvpBattles <= 0) return null;
+  const { pvpBattles, wins, damage, frags } = stats;
+  if (![wins, damage, frags].every(value => Number.isSafeInteger(value) && value >= 0)) return null;
+  const rate = wins / pvpBattles * 100;
+  const band = rate < 47 ? 'low' : rate < 52 ? 'normal' : rate < 56 ? 'green' : rate < 60 ? 'blue' : 'top';
+  return {
+    winRate: `<strong class="mono win-rate ${band}">${rate.toFixed(1)}%</strong>`,
+    avgDamage: numberLabel.format(Math.round(damage / pvpBattles)),
+    avgFrags: (frags / pvpBattles).toFixed(2),
+    battles: numberLabel.format(pvpBattles),
+  };
+}
+
+function pvpStrip(player, ship, full = false) {
+  const stats = formatShipStats(player.shipStats?.[ship.shipId]);
+  if (!stats) return '<span class="pvp-empty muted">暂无随机战绩</span>';
+  return `<div class="pvp-strip${full ? '' : ' compact'}">
+    <div class="pvp-metric"><span>${full ? '随机胜率' : '胜率'}</span> ${stats.winRate}</div>
+    <div class="pvp-metric"><span>场均伤害</span> <strong class="mono">${stats.avgDamage}</strong></div>
+    ${full ? `<div class="pvp-metric"><span>场均击沉</span> <strong class="mono">${stats.avgFrags}</strong></div>` : ''}
+    <div class="pvp-metric"><span>随机场次</span> <strong class="mono">${stats.battles}</strong></div></div>`;
+}
+
 function shipIdentity(ship) {
   return `<div class="result-name">${tierLabel(ship.tier)}<span title="${esc(TYPES[ship.type] ?? ship.type)}">${svg(ship.type)}</span>
     <h3>${esc(ship.name)}</h3></div><div class="result-meta"><span class="muted">${nationName(ship.nation)}</span>${categoryBadge(ship.category)}</div>`;
@@ -295,7 +325,8 @@ function renderSoloStage(pool) {
   const pick = state.soloPick;
   if (pick) {
     stage.innerHTML = `${stageHead('抽船舞台', '战舰已揭晓', true)}
-      <div class="stage-content revealed">${shipVisual(pick.ship)}${shipIdentity(pick.ship)}${statsStrip(pick, true)}
+      <div class="stage-content revealed" data-category="${esc(pick.ship.category)}" data-super="${pick.ship.tier === 11}">
+      ${shipVisual(pick.ship)}${shipIdentity(pick.ship)}${pvpStrip(player, pick.ship, true)}${statsStrip(pick, true)}
       <div class="stage-actions">${button('确认出击（计入降重）', 'solo-confirm', '', 'gold')}
       ${button('换一艘', 'solo-draw')}${button('拉黑此船', 'blacklist', `data-account="${player.accountId}" data-ship="${pick.ship.shipId}"`, 'danger')}</div></div>`;
     return;
@@ -309,17 +340,39 @@ function renderSoloStage(pool) {
     ${player && noCatalog && player.syncMode !== 'demo' ? onboarding() : ''}</div>`;
 }
 
+function resultSummary(results) {
+  const wins = results.filter(result => result === 'win').length;
+  const losses = results.filter(result => result === 'loss').length;
+  const trend = wins > losses ? 'up' : wins < losses ? 'down' : 'even';
+  return wins + losses ? `<span class="history-summary mono" data-trend="${trend}">${wins}胜 ${losses}负 · ${(wins / (wins + losses) * 100).toFixed(1)}%</span>` : '';
+}
+
+function resultButtons(entry, result, applyGroup = false) {
+  return ['win', 'loss'].map(value => button(value === 'win' ? '胜' : '负', 'history-result',
+    `data-entry="${esc(entry.entryId)}" data-group="${applyGroup}" data-value="${value}" data-selected="${value === result}"
+    aria-pressed="${value === result}"`, `result-button ${value}`)).join('');
+}
+
+function damageLabel(damage) {
+  if (damage == null) return '';
+  const value = damage >= 10000 ? `${(damage / 10000).toFixed(1)}万` : numberLabel.format(damage);
+  return `<span class="muted mono" title="本局伤害 ${numberLabel.format(damage)}">${value}</span>`;
+}
+
 function renderHistory(pool) {
   const player = activePlayer();
-  const history = state.history.filter(entry => entry.accountId === player?.accountId).slice(0, 12);
+  const history = state.history.filter(entry => entry.accountId === player?.accountId);
   $('#history-panel').innerHTML = `<div class="panel-head"><h2>本轮出击记录</h2>
-    ${button('重置本轮降重', 'history-reset', player?.roundCounter ? '' : 'disabled', 'text-button')}</div><div class="history-list">
+    <div class="inline-actions">${resultSummary(history.map(entry => entry.result))}
+    ${player && player.syncMode !== 'demo' ? button('同步 WG 胜负', 'history-sync', 'data-view="solo"', 'text-button') : ''}
+    ${button('重置本轮降重', 'history-reset', player?.roundCounter ? '' : 'disabled', 'text-button')}</div></div><div class="history-list">
     ${history.length ? history.map(entry => {
       const ship = state.shipById.get(entry.shipId);
       const count = player.drawCounts[entry.shipId]?.recentCount ?? 0;
       const factor = decayMultiplier(player, entry.shipId, state.preferences, pool.candidateCount);
-      return `<div class="history-chip" title="${timeLabel(entry.at)}">${tierLabel(ship?.tier)} ${esc(ship?.name ?? entry.shipId)}
+      return `<div class="history-chip" data-result="${esc(entry.result ?? '')}" title="${timeLabel(entry.at)}">${tierLabel(ship?.tier)} ${esc(ship?.name ?? entry.shipId)}
         <span class="mono muted">${count} 次</span><span class="mono tier">×${factor.toFixed(2)}</span>
+        ${damageLabel(entry.battleDamage)}${resultButtons(entry, entry.result)}
         ${button('×', 'history-undo', `data-entry="${esc(entry.entryId)}" aria-label="撤销 ${esc(ship?.name ?? entry.shipId)} 出击"`, 'icon-button danger')}</div>`;
     }).join('') : '<p class="empty">确认出击后，战舰会记录在这里。</p>'}</div>`;
 }
@@ -355,9 +408,10 @@ function renderDivisionFilters(tiers) {
       ${button('自动随机共同等级', 'tier-mode', `data-value="auto" aria-pressed="${!state.explicitTier}"`, 'chip')}
       ${button('指定等级范围', 'tier-mode', `data-value="explicit" aria-pressed="${state.explicitTier}"`, 'chip')}</div>
       <div class="common-tiers">当前可共抽共同等级 <div class="tier-list">${tiers.length
-        ? tiers.map(tier => `<span class="common-tier mono">${ROMAN[tier]}</span>`).join('') : '<span>暂无共同等级</span>'}</div></div></section>
+        ? tiers.map(tier => `<span class="common-tier mono">${formatTier(tier, '/')}</span>`).join('') : '<span>暂无共同等级</span>'}</div></div></section>
     ${state.explicitTier ? renderFilter('tiers', filters) : ''}${renderFilter('categories', filters)}${renderFilter('nations', filters)}
     <section class="filter-group"><div class="group-head"><h3>分舰队合规</h3></div>
+      <div class="option-row">${toggle('允许 X 与 ★ 混编同抽', 'data-rule="mixTenAndSuper"', state.rules.mixTenAndSuper)}</div>
       <div class="option-row">${toggle('最多 1 航母', 'data-rule="maxCV"', state.rules.maxCV === 1)}</div>
       <div class="option-row"><label class="field">潜艇上限
       <select data-rule="maxSS">${[[1, '最多 1 潜艇'], [2, '最多 2 潜艇'], ['', '不限']].map(([value, label]) => selectOption(value, label, state.rules.maxSS === (value || null))).join('')}</select></label></div>
@@ -366,13 +420,15 @@ function renderDivisionFilters(tiers) {
 }
 
 function divisionCard(member, pick, pending) {
-  const id = member.player.accountId;
+  const { player } = member;
+  const id = player.accountId;
   const rolling = pending && (!pending.member || pending.member === id);
-  return `<article class="division-card ${pick ? 'revealed' : ''}"><strong>${esc(member.player.nickname)}</strong>
-    ${rolling ? slot(id) : pick ? `${shipVisual(pick.ship)}${shipIdentity(pick.ship)}${statsStrip(pick)}`
+  return `<article class="division-card${pick ? ' revealed' : ''}"${pick ? ` data-category="${esc(pick.ship.category)}" data-super="${pick.ship.tier === 11}"` : ''}>
+    <header class="division-card-head"><i class="status-dot ${esc(player.syncMode)}" aria-hidden="true"></i><strong>${esc(player.nickname)}</strong></header>
+    ${rolling ? slot(id) : pick ? `${shipVisual(pick.ship)}${shipIdentity(pick.ship)}${pvpStrip(player, pick.ship)}${statsStrip(pick)}`
     : `<div class="ship-visual">${svg('Anchor')}</div><span class="muted">等待抽取</span>`}
     ${state.divisionPick && !pending ? `<div class="stage-actions">
-      ${button('单独换一艘同级', 'division-reroll', `data-account="${id}"`)}
+      ${button(state.divisionPick.tier === MIXED_TIER ? '单独换一艘' : '单独换一艘同级', 'division-reroll', `data-account="${id}"`)}
       ${pick ? button('拉黑此船', 'blacklist', `data-account="${id}" data-ship="${pick.ship.shipId}"`, 'danger') : ''}</div>` : ''}
   </article>`;
 }
@@ -383,7 +439,7 @@ function renderDivisionStage(members, tiers) {
   if (pending && stage.querySelector('[data-slot]')) return;
   const result = state.divisionPick;
   const tier = pending?.tier ?? result?.tier;
-  const tierText = tier ? `TIER ${ROMAN[tier]}` : '待揭晓';
+  const tierText = tier ? bannerTierLabel(tier) : '待揭晓';
   const confirmable = result?.picks.length === members.length && result.picks.every(pick => pick.ship);
   stage.innerHTML = `${stageHead('阵容揭晓', pending ? '搜索中' : result ? '阵容已揭晓' : '编组待命', Boolean(result && !pending))}
     <div class="division-stage-body"><div class="banner">${svg('Anchor')} 分舰队出击等级 <strong class="mono">${tierText}</strong></div>
@@ -396,12 +452,45 @@ function renderDivisionStage(members, tiers) {
     </div>`;
 }
 
+function renderDivisionHistory(members) {
+  const groups = new Map();
+  for (const entry of state.history) {
+    if (entry.mode !== 'division' || !entry.groupId) continue;
+    if (!groups.has(entry.groupId)) groups.set(entry.groupId, []);
+    groups.get(entry.groupId).push(entry);
+  }
+  const sorties = [...groups.values()].filter(entries => entries.some(entry => state.selected.has(entry.accountId)))
+    .map(entries => ({
+      entries, result: entries.every(entry => entry.result === entries[0].result) ? entries[0].result : null,
+    }));
+  $('#division-history').innerHTML = `<div class="panel-head"><h2>本轮分舰队战绩</h2><div class="inline-actions">
+    ${resultSummary(sorties.map(sortie => sortie.result))}
+    ${members.some(({ player }) => player.syncMode !== 'demo') ? button('同步 WG 胜负', 'history-sync', 'data-view="division"', 'text-button') : ''}
+    </div></div><div class="history-list division-history-list">
+    ${sorties.length ? sorties.map(({ entries, result }) => {
+      const first = entries[0];
+      const tiers = [...new Set(entries.map(entry => state.shipById.get(entry.shipId)?.tier).filter(Boolean))].sort((a, b) => a - b);
+      const tier = first.tier != null ? formatTier(first.tier) : tiers.map(value => formatTier(value)).join(' / ') || '–';
+      return `<article class="division-history-row" data-result="${esc(result ?? '')}">
+        <div class="history-group-meta"><strong class="mono">TIER ${tier}</strong>
+          <time class="muted" datetime="${esc(first.at)}">${timeLabel(first.at)}</time></div>
+        <div class="history-members">${entries.map(entry => {
+          const ship = state.shipById.get(entry.shipId);
+          return `<span class="history-chip"><span class="muted">${esc(playerById(entry.accountId)?.nickname ?? entry.accountId)}</span>
+            ${tierLabel(ship?.tier)} ${esc(ship?.name ?? entry.shipId)} ${damageLabel(entry.battleDamage)}</span>`;
+        }).join('')}</div>
+        <div class="inline-actions">${resultButtons(first, result, true)}
+          ${button('撤销整局', 'history-undo-group', `data-group="${esc(first.groupId)}"`, 'text-button danger')}</div></article>`;
+    }).join('') : '<p class="empty">确认分舰队出击后，整局阵容会记录在这里。</p>'}</div>`;
+}
+
 function renderDivision() {
   const members = divisionMembers();
   const tiers = commonTiers(members, state.catalog, divisionFilters(), state.preferences, state.rules);
   renderDivisionRoster(members);
   renderDivisionFilters(tiers);
   renderDivisionStage(members, tiers);
+  renderDivisionHistory(members);
 }
 
 const portTabs = { all: '全部船只', active: '现役在港', blacklist: '黑名单', sold: '已标记卖出' };
@@ -459,9 +548,12 @@ function renderPortRows() {
     const black = blacklist.has(id);
     const isSold = sold.has(id);
     const attrs = `data-account="${player.accountId}" data-ship="${id}"`;
+    const stats = formatShipStats(player.shipStats?.[id]);
     return `<tr><td>${shipVisual(ship, true)}</td><td>${tierLabel(ship.tier)}</td><td title="${esc(TYPES[ship.type] ?? '')}">${svg(ship.type)}<span class="sr-only">${esc(TYPES[ship.type] ?? '')}</span></td>
       <td class="table-name">${esc(ship.name)}</td><td>${nationName(ship.nation) || '–'}</td><td>${ship.category ? categoryBadge(ship.category) : '–'}</td>
-      <td class="mono">${player.shipBattles[id] ?? 0}</td><td class="mono">${weights.has(id) ? weightLabel(weights.get(id)) : '–'}</td>
+      <td class="mono">${player.shipBattles[id] ?? 0}</td>
+      <td>${stats?.winRate ?? '<span class="muted">暂无随机战绩</span>'}</td><td class="mono">${stats?.avgDamage ?? '–'}</td>
+      <td class="mono">${weights.has(id) ? weightLabel(weights.get(id)) : '–'}</td>
       <td><div class="inline-actions">
       ${button(black ? '解除拉黑' : '拉黑', 'ship-patch', `${attrs} data-value="${black ? 'blacklist_remove' : 'blacklist_add'}"`, `table-action ${black ? '' : 'danger'}`)}
       ${button(isSold ? '恢复在港' : '标记卖出', 'ship-patch', `${attrs} data-value="${isSold ? 'sold_remove' : 'sold_add'}"`, 'table-action')}
@@ -469,8 +561,8 @@ function renderPortRows() {
       </div></td></tr>`;
   }).join('');
   panel.innerHTML = `<p class="port-summary">共 <span class="mono">${rows.length}</span> 艘${unknown.length ? ` · ${unknown.length} 艘缺少百科资料，刷新百科后可重新匹配` : ''}</p>
-    ${rows.length ? `<div class="table-wrap"><table aria-label="舰船列表"><thead><tr>
-      <th>舰影</th><th>等级</th><th>舰种</th><th>船名</th><th>国家</th><th>船型</th><th>场次</th><th>当前权重</th><th>操作</th>
+    ${rows.length ? `<div class="table-wrap" tabindex="0" role="region" aria-label="港口舰船表格"><table aria-label="舰船列表"><thead><tr>
+      <th>舰影</th><th>等级</th><th>舰种</th><th>船名</th><th>国家</th><th>船型</th><th>场次</th><th>随机胜率</th><th>场均伤害</th><th>当前权重</th><th>操作</th>
       </tr></thead><tbody>${table}</tbody></table></div>` : '<p class="empty">当前条件下没有战舰。</p>'}
     ${pages > 1 ? `<div class="inline-actions port-summary">
       ${button('上一页', 'port-page', `data-value="-1" ${state.portPage === 0 ? 'disabled' : ''}`)}
@@ -525,7 +617,7 @@ function render() {
   $('#view-title').textContent = title;
   $('#view-summary').innerHTML = state.view === 'solo' && activePlayer()
     ? `${modeBadge(activePlayer())} <span class="mono">${shipIdsFor(activePlayer()).size}</span> 艘已入港`
-    : state.view === 'division' ? '同级配队 · 每位成员独立舰种筛选'
+    : state.view === 'division' ? '共同档位 · 每位成员独立舰种筛选'
       : state.view === 'port' ? '舰队、黑名单与出击权重' : '';
   for (const view of Object.keys(viewTitles)) {
     $(`#${view}-view`).hidden = view !== state.view;
@@ -642,11 +734,11 @@ async function performDraw(view, member) {
       if (state.pendingDraw !== request) return;
       request.tier = result.tier;
       if (state.view === 'division') {
-        $('#division-stage .banner strong').textContent = `TIER ${ROMAN[result.tier]}`;
+        $('#division-stage .banner strong').innerHTML = bannerTierLabel(result.tier);
       }
       await animatePicks(result.picks, view);
       if (state.pendingDraw === request) state.divisionPick = member
-        ? { tier: result.tier, picks: [...previous.picks.filter(pick => pick.accountId !== member), result.pick] }
+        ? { ...result, picks: [...previous.picks.filter(pick => pick.accountId !== member), result.pick] }
         : result;
     }
   } catch (error) {
@@ -681,6 +773,35 @@ async function refreshState(clearDraws = true) {
   render();
 }
 
+function refreshPlayerStats(id) {
+  if (!statsRefreshes.has(id)) {
+    statsRefreshes.set(id, api(`/api/players/${id}/refresh?reconcile=1`, 'POST').finally(() => statsRefreshes.delete(id)));
+  }
+  return statsRefreshes.get(id);
+}
+
+async function backfillShipStats() {
+  const players = state.players.filter(player => player.syncMode !== 'demo' && !Object.keys(player.shipStats ?? {}).length);
+  const results = await Promise.allSettled(players.map(player => refreshPlayerStats(player.accountId)));
+  if (results.some(result => result.status === 'fulfilled')) await refreshState(false);
+}
+
+async function syncHistory(view) {
+  const players = view === 'solo' ? [activePlayer()] : divisionMembers().map(({ player }) => player);
+  const results = await Promise.allSettled(players.filter(player => player && player.syncMode !== 'demo')
+    .map(player => refreshPlayerStats(player.accountId)));
+  const synced = results.filter(result => result.status === 'fulfilled');
+  if (!synced.length) {
+    if (results.length) throw results[0].reason;
+    return;
+  }
+  const count = synced.reduce((total, { value }) => total + value.reconciledCount, 0);
+  const failures = results.length - synced.length;
+  await refreshState(false);
+  const message = count ? `已核对 ${count} 局胜负` : 'WG 战绩暂未更新，可手动点击胜/负标记';
+  notify(failures ? `${message} · ${failures} 位队友同步失败` : message);
+}
+
 async function confirmPicks(view) {
   if (state.pendingDraw) return;
   const result = view === 'solo' ? state.soloPick : state.divisionPick;
@@ -689,7 +810,8 @@ async function confirmPicks(view) {
     ? [{ accountId: state.active, shipId: result.ship.shipId }]
     : result.picks.map(pick => ({ accountId: pick.accountId, shipId: pick.ship.shipId }));
   result.requestId ??= crypto.randomUUID();
-  await api('/api/draw/confirm', 'POST', { picks, requestId: result.requestId });
+  await api('/api/draw/confirm', 'POST', { picks, requestId: result.requestId, mode: view,
+    ...(view === 'division' && { tier: result.tier }) });
   await refreshState();
   notify(view === 'solo' ? '已确认出击并更新降重' : '全队出击已记录');
 }
@@ -869,9 +991,9 @@ const actions = {
   }),
   'nickname-import': ({ account, nickname }) => mutate(() => importNickname(account, nickname)),
   'player-refresh': ({ account }) => mutate(async () => {
-    const result = await api(`/api/players/${account}/refresh`, 'POST');
+    const result = await refreshPlayerStats(account);
     await refreshState();
-    notify(`已刷新 ${result.player.nickname} 的舰队`);
+    notify(`已刷新 ${result.player.nickname} 的舰队${result.reconciledCount ? ` · 核对 ${result.reconciledCount} 局胜负` : ''}`);
   }),
   'player-delete': ({ account }) => {
     if (!window.confirm(`删除 ${playerById(account)?.nickname} 的本地档案和出击记录？`)) return;
@@ -916,6 +1038,17 @@ const actions = {
     if (undo) return mutate(() => patchShip(undo.accountId, undo.shipId, 'blacklist_remove', state.view === 'division'));
   },
   'ship-patch': ({ account, ship, value }) => mutate(() => patchShip(account, Number(ship), value)),
+  'history-result': ({ entry, group, value, selected }) => mutate(async () => {
+    await api(`/api/history/${entry}`, 'PATCH', { result: selected === 'true' ? null : value, applyGroup: group === 'true' });
+    await refreshState(false);
+    $(`[data-action="history-result"][data-entry="${CSS.escape(entry)}"][data-group="${group}"][data-value="${value}"]`)?.focus();
+  }),
+  'history-sync': ({ view }) => mutate(() => syncHistory(view)),
+  'history-undo-group': ({ group }) => mutate(async () => {
+    await api(`/api/history/group/${group}`, 'DELETE');
+    await refreshState();
+    notify('已撤销整局出击并回退队员降重计数');
+  }),
   'history-undo': ({ entry }) => mutate(async () => {
     await api(`/api/history/${entry}`, 'DELETE');
     await refreshState();
@@ -975,7 +1108,7 @@ document.addEventListener('change', event => {
     render();
   } else if (input.dataset.rule) {
     const rule = input.dataset.rule;
-    state.rules[rule] = rule === 'noDuplicateShip' ? input.checked
+    state.rules[rule] = ['noDuplicateShip', 'mixTenAndSuper'].includes(rule) ? input.checked
       : rule === 'maxCV' ? (input.checked ? 1 : null) : (Number(input.value) || null);
     invalidateDraws();
     render();
@@ -1070,6 +1203,7 @@ async function initialize() {
     await loadBootstrap(localBootstrap);
     if (clientStore) updateCatalog(await clientStore.catalogSnapshot());
     render();
+    backfillShipStats().catch(() => {});
     const sharing = importShareFromHash();
     updateCatalog(await api('/api/encyclopedia'));
     render();

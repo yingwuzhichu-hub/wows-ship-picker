@@ -10,9 +10,9 @@ import { createStore } from './src/store.mjs';
 import {
   accountId, assert, collectSharedStats, confirmSortie, DEMO_IDS, filtersFor, findPlayer, HttpError,
   importBackup, loadDemoPlayers, mergeSharedMembers, object, patchPlayerShip, publicPlayer,
-  resetWeights, savePlayer, sharePayload, shipId, undoSortie, withDemoCatalog,
+  reconcilePlayerStats, resetWeights, savePlayer, setSortieResult, sharePayload, shipId, undoSortie, undoSortieGroup, withDemoCatalog,
 } from './public/player-state.mjs';
-import { drawDivision, drawSolo, preferencesFor, TIERS } from './src/picker-engine.mjs';
+import { drawDivision, drawSolo, MIXED_TIER, preferencesFor, TIERS } from './src/picker-engine.mjs';
 import demoCatalog from './public/demo-ships.json' with { type: 'json' };
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -117,7 +117,7 @@ export async function createApp(config, wg = createWgClient(config)) {
     if (method === 'GET' && path === '/api/bootstrap') {
       const { players, preferences, history } = store.state;
       return json(res, { ok: true, config: { realm: config.realm, hasAppId: Boolean(config.appId) },
-        encyclopedia: catalogInfo(), players: players.map(publicPlayer), preferences, history: history.slice(0, 120) });
+        encyclopedia: catalogInfo(), players: players.map(publicPlayer), preferences, history });
     }
     if (method === 'GET' && path === '/api/encyclopedia') {
       if (url.searchParams.get('refresh') === '1') {
@@ -228,23 +228,27 @@ export async function createApp(config, wg = createWgClient(config)) {
       }
       if (method === 'POST' && action === 'refresh') {
         const old = findPlayer(store.state, id);
-        if (old.syncMode === 'demo') return json(res, { ok: true, player: publicPlayer(old) });
+        if (old.syncMode === 'demo') return json(res, { ok: true, player: publicPlayer(old), reconciledCount: 0 });
         if (old.syncMode === 'port' && !publicPlayer(old).hasValidToken) {
           return json(res, { ok: false, needReauth: true, message: NEED_REAUTH }, 401);
         }
         const fields = old.syncMode === 'port' ? await wg.exactPort(id, old.accessToken) : await wg.shipStats(id);
-        const player = await store.update(state => {
+        const result = await store.update(state => {
           const current = findPlayer(state, id);
+          let reconciledCount = 0;
           if (current.syncMode === old.syncMode && current.accessToken === old.accessToken) {
             if (old.syncMode === 'stats') {
               fields.portShipIds = [...new Set([...current.portShipIds, ...fields.portShipIds])];
               fields.shipBattles = { ...current.shipBattles, ...fields.shipBattles };
             }
-            Object.assign(current, fields, { syncedAt: new Date().toISOString() });
+            reconciledCount = reconcilePlayerStats(state, id, fields.shipStats);
+            Object.assign(current, fields, {
+              shipStats: { ...current.shipStats, ...fields.shipStats }, syncedAt: new Date().toISOString(),
+            });
           }
-          return current;
+          return { player: publicPlayer(current), reconciledCount };
         });
-        return json(res, { ok: true, player: publicPlayer(player) });
+        return json(res, { ok: true, ...result });
       }
       if (method === 'PATCH' && action === 'ships') {
         const input = await readBody(req);
@@ -282,7 +286,8 @@ export async function createApp(config, wg = createWgClient(config)) {
       assert(new Set(members.map(member => member.player.accountId)).size === members.length, '分舰队成员不可重复');
       const options = {};
       if (input.rerollMemberId != null) {
-        assert(TIERS.includes(input.lockedTier) && Array.isArray(input.lockedPicks) && input.lockedPicks.length <= members.length, '锁定阵容格式无效');
+        assert((TIERS.includes(input.lockedTier) || input.lockedTier === MIXED_TIER) &&
+          Array.isArray(input.lockedPicks) && input.lockedPicks.length <= members.length, '锁定阵容格式无效');
         options.rerollMemberId = accountId(input.rerollMemberId);
         options.lockedTier = input.lockedTier;
         options.lockedPicks = input.lockedPicks.map(pick => ({ accountId: accountId(object(pick).accountId), shipId: shipId(pick.shipId) }));
@@ -296,10 +301,23 @@ export async function createApp(config, wg = createWgClient(config)) {
       const result = await store.update(state => confirmSortie(state, input, catalogShips(), randomUUID));
       return json(res, { ok: true, ...result });
     }
-    if (method === 'DELETE' && path.startsWith('/api/history/')) {
-      const id = path.slice('/api/history/'.length);
-      const player = await store.update(state => undoSortie(state, id));
-      return json(res, { ok: true, player });
+    const historyGroup = /^\/api\/history\/group\/([^/]+)$/.exec(path);
+    if (method === 'DELETE' && historyGroup) {
+      const players = await store.update(state => undoSortieGroup(state, historyGroup[1]));
+      return json(res, { ok: true, players });
+    }
+    const historyEntry = /^\/api\/history\/([^/]+)$/.exec(path);
+    if (historyEntry) {
+      const [, id] = historyEntry;
+      if (method === 'PATCH') {
+        const { result, applyGroup } = object(await readBody(req));
+        const entries = await store.update(state => setSortieResult(state, id, result, applyGroup));
+        return json(res, { ok: true, entries });
+      }
+      if (method === 'DELETE') {
+        const player = await store.update(state => undoSortie(state, id));
+        return json(res, { ok: true, player });
+      }
     }
     if (method === 'GET' && path === '/api/export') {
       const { players, preferences, history } = store.state;

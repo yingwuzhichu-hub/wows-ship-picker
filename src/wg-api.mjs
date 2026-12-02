@@ -54,8 +54,10 @@ export function createWgClient({ wgBaseUrl, wgAuthBaseUrl = 'https://api.worldof
     return (reply.data ?? []).map(row => ({ accountId: String(row.account_id), nickname: row.nickname }));
   }
 
-  async function shipStats(accountId) {
-    const reply = await get('/wows/ships/stats/', { account_id: accountId, extra: 'pve', fields: STATS_FIELDS });
+  async function shipStats(accountId, accessToken) {
+    const reply = await get('/wows/ships/stats/', {
+      account_id: accountId, extra: 'pve', fields: STATS_FIELDS, ...(accessToken && { access_token: accessToken }),
+    });
     return parseShipStats(reply, accountId, HIDDEN_STATS);
   }
 
@@ -64,14 +66,14 @@ export function createWgClient({ wgBaseUrl, wgAuthBaseUrl = 'https://api.worldof
       get('/wows/account/info/', {
         account_id: accountId, access_token: accessToken, extra: 'private.port', fields: 'nickname,private.port',
       }),
-      shipStats(accountId).catch(() => null),
+      shipStats(accountId, accessToken).catch(() => null),
     ]);
     const row = reply.data?.[accountId];
     if (!Array.isArray(row?.private?.port) || !row.nickname) throw new WgError('WG 未返回精确港口，请重新点击 WG 登录刷新', 401, false, true);
     return {
       nickname: row.nickname,
       portShipIds: [...new Set(row.private.port.filter(id => Number.isSafeInteger(id) && id > 0))],
-      ...(stats && { shipBattles: stats.shipBattles }),
+      ...(stats && { shipBattles: stats.shipBattles, shipStats: stats.shipStats }),
     };
   }
 

@@ -20,7 +20,8 @@ function setup(t, upstream, withCache = true) {
     if (original) Object.defineProperty(globalThis, 'caches', original);
     else delete globalThis.caches;
   });
-  t.mock.method(globalThis, 'fetch', async url => {
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = input instanceof URL ? input : new URL(String(input));
     calls.push(url);
     assert.equal(url.searchParams.get('application_id'), APP.WG_APP_ID);
     return upstream(url);
@@ -35,7 +36,7 @@ function setup(t, upstream, withCache = true) {
     await Promise.all(pending);
     return { status: response.status, cache: response.headers.get('Cache-Control'), body: await response.json() };
   }
-  return { calls, run };
+  return { calls, run, entries };
 }
 
 test('Pages 健康检查、区服和缺少应用配置的错误', async t => {
@@ -106,33 +107,45 @@ test('Pages 昵称严格校验、按区服代理并缓存 60 秒', async t => {
   assert.deepEqual(calls.map(url => url.host), ['api.worldofwarships.eu', 'api.worldofwarships.com']);
 });
 
-test('Pages 船池缓存 5 分钟，两种隐藏战绩返回 422 且不缓存', async t => {
-  const { run, calls } = setup(t, url => {
+test('Pages 船池返回随机战绩、版本化缓存和强制刷新，两种隐藏战绩返回 422', async t => {
+  let wins = 5;
+  const { run, calls, entries } = setup(t, url => {
     assert.equal(url.pathname, '/wows/ships/stats/');
-    assert.equal(url.searchParams.get('fields'), 'ship_id,pvp.battles,pve.battles');
+    assert.equal(url.searchParams.get('fields'), 'ship_id,pvp.battles,pvp.wins,pvp.damage_dealt,pvp.frags,pvp.survived_battles,pve.battles');
     assert.equal(url.searchParams.get('extra'), 'pve');
     const id = url.searchParams.get('account_id');
     if (id === '2') return Response.json({ status: 'ok', data: { 2: null } });
     if (id === '3') return Response.json({ status: 'ok', meta: { hidden: [3] }, data: { 3: [] } });
     return Response.json({ status: 'ok', data: { 1: [
-      { ship_id: 100, pvp: { battles: 9 }, pve: { battles: 3 } }, { ship_id: 200 }, { ship_id: -1 },
+      { ship_id: 100, pvp: { battles: 9, wins, damage_dealt: 550000, frags: 12, survived_battles: 4 }, pve: { battles: 3 } },
+      { ship_id: 200, pvp: { wins: -1, damage_dealt: 1.5, frags: '2' } }, { ship_id: -1 },
     ] } });
   });
   for (const id of ['demo-xiaoying', '+1', '1234567890123456']) {
     assert.equal((await run(playerShips, `wg/player-ships?accountId=${encodeURIComponent(id)}`)).status, 400);
   }
-  const result = await run(playerShips, 'wg/player-ships?accountId=1');
+  const path = 'wg/player-ships?accountId=1';
+  entries.set(`https://picker.pages.dev/api/${path}&realm=asia`, Response.json({ ok: true, portShipIds: [999] }));
+  const result = await run(playerShips, path);
   assert.deepEqual(result, { status: 200, cache: 'public, max-age=300', body: {
     ok: true, portShipIds: [100, 200], shipBattles: { 100: 12, 200: 0 },
+    shipStats: {
+      100: { pvpBattles: 9, wins: 5, damage: 550000, frags: 12, survived: 4 },
+      200: { pvpBattles: 0, wins: 0, damage: 0, frags: 0, survived: 0 },
+    },
   } });
-  assert.deepEqual(await run(playerShips, 'wg/player-ships?accountId=1'), result);
+  wins++;
+  assert.deepEqual(await run(playerShips, path), result);
+  const fresh = await run(playerShips, `${path}&refresh=1`);
+  assert.equal(fresh.body.shipStats[100].wins, 6);
+  assert.deepEqual(await run(playerShips, path), fresh);
   for (const id of ['2', '3', '2']) {
     assert.deepEqual(await run(playerShips, `wg/player-ships?accountId=${id}`), {
       status: 422, cache: 'no-store',
       body: { ok: false, message: '该玩家在 WG 官网隐藏了公开战绩，无法通过昵称直接读取船池' },
     });
   }
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 5);
 });
 
 test('Pages 无 Edge Cache 仍可查询，WG 错误脱敏且不缓存', async t => {

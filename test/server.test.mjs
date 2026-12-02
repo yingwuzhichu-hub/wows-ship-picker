@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../server.mjs';
-import { HIDDEN_STATS, WgError } from '../src/wg-api.mjs';
+import { createWgClient, HIDDEN_STATS, WgError } from '../src/wg-api.mjs';
 import demoCatalog from '../public/demo-ships.json' with { type: 'json' };
 
 async function setup(t, overrides = {}) {
@@ -42,6 +42,7 @@ test('离线流程，确认的原子性、并发与重试，撤销、备份及�
   const catalog = await api('/api/encyclopedia');
   assert.equal(catalog.ships.length, 30);
   const { players } = await api('/api/players/demo', 'POST');
+  assert.ok(Object.values(players[0].shipStats).some(stats => stats.pvpBattles && stats.wins && stats.damage && stats.frags));
   const [a, b] = players.map(item => item.accountId);
   const solo = await api('/api/draw/solo', 'POST', { accountId: a });
   assert.ok(solo.pick.ship.shipId);
@@ -129,7 +130,8 @@ test('本地健康检查、浏览器模式静态资源、船池代理与小队�
     encyclopedia: async () => demoCatalog,
     shipStats: async id => {
       if (id === '2') throw new WgError(HIDDEN_STATS, 422);
-      return { portShipIds: [shipId], shipBattles: { [shipId]: 7 } };
+      return { portShipIds: [shipId], shipBattles: { [shipId]: 7 },
+        shipStats: { [shipId]: { pvpBattles: 4, wins: 3, damage: 170000, frags: 5, survived: 1 } } };
     },
   });
   assert.deepEqual(await api('/api/health'), { status: 200, ok: true, mode: 'local', realm: 'asia', hasAppId: true });
@@ -140,7 +142,9 @@ test('本地健康检查、浏览器模式静态资源、船池代理与小队�
   await assert.rejects(readFile(join(dataDir, 'encyclopedia-cache.json')), { code: 'ENOENT' });
   assert.equal((await api('/api/wg/player-ships?accountId=demo-xiaoying')).status, 400);
   assert.equal((await api('/api/wg/player-ships?accountId=2')).status, 422);
-  assert.deepEqual((await api('/api/wg/player-ships?accountId=1')).portShipIds, [shipId]);
+  const proxy = await api('/api/wg/player-ships?accountId=1');
+  assert.deepEqual(proxy.portShipIds, [shipId]);
+  assert.equal(proxy.shipStats[shipId].wins, 3);
   await assert.rejects(readFile(join(dataDir, 'store.json')), { code: 'ENOENT' });
   await api('/api/players/import-nickname', 'POST', { accountId: '1', nickname: 'One' });
   const { entries } = await api('/api/draw/confirm', 'POST', [{ accountId: '1', shipId }]);
@@ -150,6 +154,103 @@ test('本地健康检查、浏览器模式静态资源、船池代理与小队�
   assert.equal(share.status, 200);
   assert.deepEqual(share.players[0].soldShipIds, [shipId]);
   assert.equal(share.players[0].roundCounter, 1);
+  assert.deepEqual(share.players[0].shipStats, proxy.shipStats);
   assert.equal(share.failures[0].nickname, 'Two');
   assert.deepEqual((await api('/api/bootstrap')).history, entries);
+});
+
+test('精确港口使用授权读取单船随机战绩，并保持港口与出战船池独立', async () => {
+  const client = createWgClient({ wgBaseUrl: 'https://wg.test', appId: 'mock-app-id' }, async url => {
+    assert.equal(url.searchParams.get('access_token'), 'mock-test-token');
+    assert.equal(url.searchParams.get('account_id'), '42');
+    if (url.pathname === '/wows/account/info/') return Response.json({
+      status: 'ok', data: { 42: { nickname: 'Port', private: { port: [1, 2, 1] } } },
+    });
+    assert.equal(url.pathname, '/wows/ships/stats/');
+    return Response.json({ status: 'ok', data: { 42: [
+      { ship_id: 3, pvp: { battles: 9, wins: 5, damage_dealt: 123000, frags: 4, survived_battles: 2 }, pve: { battles: 2 } },
+    ] } });
+  });
+  assert.deepEqual(await client.exactPort('42', 'mock-test-token'), {
+    nickname: 'Port', portShipIds: [1, 2], shipBattles: { 3: 11 },
+    shipStats: { 3: { pvpBattles: 9, wins: 5, damage: 123000, frags: 4, survived: 2 } },
+  });
+});
+
+test('本地混编、手动整局胜负、刷新核对与撤销后重建成员权重', async t => {
+  const ten = demoCatalog.find(ship => ship.tier === 10 && ship.type === 'Battleship').shipId;
+  const star = demoCatalog.find(ship => ship.tier === 11 && ship.type === 'Cruiser').shipId;
+  const base = { pvpBattles: 12, wins: 6, damage: 450000, frags: 10, survived: 2 };
+  let latest = base;
+  const { api, dataDir } = await setup(t, {
+    shipStats: async id => ({
+      portShipIds: id === '1' ? [ten, star] : [ten],
+      shipBattles: { [ten]: latest.pvpBattles + 3 },
+      shipStats: id === '1' ? { [ten]: latest, [star]: base } : { [ten]: base },
+    }),
+  });
+  const members = ['1', '2'];
+  for (const id of members) {
+    const { player } = await api('/api/players/import-nickname', 'POST', { accountId: id, nickname: 'Captain' + id });
+    assert.deepEqual(player.shipStats[ten], base);
+  }
+  const picks = members.map(accountId => ({ accountId, shipId: ten }));
+  const reroll = await api('/api/draw/division', 'POST', {
+    members, filters: { tiers: [10, 11] }, rerollMemberId: '1', lockedTier: '10-11', lockedPicks: picks,
+  });
+  assert.equal(reroll.pick.ship.shipId, star);
+  assert.deepEqual(reroll.tiers, [10, 11]);
+
+  const { entries: [first, second] } = await api('/api/draw/confirm', 'POST', { picks, tier: reroll.tier });
+  assert.equal(first.mode, 'division');
+  assert.equal(first.result, null);
+  assert.equal(first.groupId, second.groupId);
+  const patch = (entry, result, applyGroup = false) => api(`/api/history/${entry.entryId}`, 'PATCH', { result, applyGroup });
+  assert.deepEqual((await patch(first, 'win', true)).entries.map(entry => entry.result), ['win', 'win']);
+  assert.deepEqual((await patch(first, null, true)).entries.map(entry => entry.result), [null, null]);
+  assert.deepEqual((await patch(second, 'win')).entries.map(entry => entry.result), ['win']);
+  assert.equal((await patch(first, 'draw')).status, 400);
+  assert.equal((await patch(first, 'win', 'true')).status, 400);
+
+  const refresh = () => api('/api/players/1/refresh?reconcile=1', 'POST');
+  latest = { ...base, pvpBattles: 14, wins: 7 };
+  assert.equal((await refresh()).reconciledCount, 0);
+  latest = { ...base, pvpBattles: 13, wins: 8 };
+  assert.equal((await refresh()).reconciledCount, 0);
+  latest = { ...base, pvpBattles: 13, damage: 558000 };
+  const synced = await refresh();
+  assert.equal(synced.reconciledCount, 1);
+  assert.deepEqual(synced.player.shipStats[ten], latest);
+  assert.equal((await refresh()).reconciledCount, 0);
+  const disk = JSON.parse(await readFile(join(dataDir, 'store.json'), 'utf8'));
+  assert.deepEqual(disk.history.map(entry => [entry.result, entry.battleDamage]), [['loss', 108000], ['win', null]]);
+  const { entries: [solo] } = await api('/api/draw/confirm', 'POST', [picks[0]]);
+  assert.equal(solo.mode, 'solo');
+  const undo = await api(`/api/history/group/${first.groupId}`, 'DELETE');
+  assert.deepEqual(undo.players.map(player => [player.roundCounter, player.drawCounts[ten]?.recentCount]), [[2, 1], [0, undefined]]);
+  assert.deepEqual((await api('/api/bootstrap')).history, [solo]);
+  assert.equal((await api(`/api/history/group/${first.groupId}`, 'DELETE')).status, 404);
+});
+
+test('本地备份兼容旧版战绩空缺，拒绝无效新字段且保持已存状态', async t => {
+  const { api } = await setup(t);
+  const { shipId } = demoCatalog[0];
+  const backup = {
+    version: 1,
+    players: [{ accountId: '1', nickname: 'Captain', syncMode: 'stats', shipBattles: { [shipId]: 13 } }],
+    history: [{ accountId: '1', shipId, at: '2026-01-01T00:00:00.000Z', round: 1 }],
+  };
+  assert.equal((await api('/api/import', 'POST', backup)).imported, 1);
+  const saved = await api('/api/export');
+  assert.deepEqual(saved.players[0].shipStats, {});
+  assert.equal(saved.players[0].shipBattles[shipId], 13);
+  assert.equal(saved.history[0].mode, 'solo');
+  assert.equal(saved.history[0].result, null);
+  for (const fields of [{ result: 'draw' }, { mode: 'ranked' }, { groupId: 'group/wrong' }, { battleDamage: -1 }, { statsSnapshot: {} }]) {
+    const invalid = { ...backup, history: [{ ...backup.history[0], ...fields }] };
+    assert.equal((await api('/api/import', 'POST', invalid)).status, 400);
+  }
+  backup.players[0].shipStats = { [shipId]: { pvpBattles: 10, wins: -1, damage: 0, frags: 0, survived: 0 } };
+  assert.equal((await api('/api/import', 'POST', backup)).status, 400);
+  assert.deepEqual(await api('/api/export'), saved);
 });

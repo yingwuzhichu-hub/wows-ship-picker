@@ -100,3 +100,44 @@ test('单成员重抽保持等级和其他成员锁定舰船，并能避开上�
   const invalid = drawDivision(members, catalog, {}, {}, rules, { ...base, lockedPicks: base.lockedPicks.slice(0, 2) }, first);
   assert.match(invalid.message, /锁定/);
 });
+
+test('X 与 ★ 自动合并成一个档位，显式筛选、严格同级与单级退化保留数字键', () => {
+  const catalog = [ship(1, { tier: 10 }), ship(2, { tier: 11 })];
+  const members = [member('a', [1]), member('b', [2])];
+  for (const filters of [{}, { tiers: null }, { tiers: [10, 11] }]) {
+    assert.deepEqual(commonTiers(members, catalog, filters), ['10-11']);
+    const result = drawDivision(members, catalog, filters, {}, {}, {}, first);
+    assert.equal(result.tier, '10-11');
+    assert.deepEqual(result.tiers, [10, 11]);
+    assert.deepEqual(result.picks.map(pick => pick.ship.tier), [10, 11]);
+  }
+  assert.deepEqual(commonTiers(members, catalog, { tiers: [10] }), []);
+  assert.deepEqual(commonTiers(members, catalog, {}, {}, { mixTenAndSuper: false }), []);
+  for (const [id, tier] of [[1, 10], [2, 11]]) {
+    const same = [member('a', [id]), member('b', [id])];
+    assert.deepEqual(commonTiers(same, catalog), [tier]);
+    assert.deepEqual(drawDivision(same, catalog, {}, {}, {}, {}, first).tiers, [tier]);
+  }
+  const both = [member('a', [1, 2]), member('b', [1, 2])];
+  assert.deepEqual(commonTiers(both, catalog, {}, {}, { mixTenAndSuper: false }), [10, 11]);
+});
+
+test('X / ★ 单成员重抽可以跨级，同时遵守锁船、航母上限和去重', () => {
+  const catalog = [ship(1, { tier: 10 }), ship(2, { tier: 11 }),
+    ship(3, { tier: 10, type: 'AirCarrier' }), ship(4, { tier: 11, type: 'AirCarrier' })];
+  const members = [member('a', [1, 2, 3, 4]), member('b', [3])];
+  const options = { rerollMemberId: 'a', lockedTier: '10-11', lockedPicks: [
+    { accountId: 'a', shipId: 1 }, { accountId: 'b', shipId: 3 },
+  ] };
+  const rules = { maxCV: 1, noDuplicateShip: true };
+  const result = drawDivision(members, catalog, {}, {}, rules, options, first);
+  assert.deepEqual(result.picks.map(pick => [pick.accountId, pick.ship.shipId]), [['a', 2]]);
+  assert.deepEqual(result.tiers, [10, 11]);
+  assert.equal(result.pick.candidateCount, 1);
+  assert.deepEqual(commonTiers([member('a', [4]), members[1]], catalog, {}, {}, rules), []);
+  members[0].player.blacklistIds = [2, 4];
+  const collapsed = drawDivision(members, catalog, {}, {}, rules, options, first);
+  assert.equal(collapsed.tier, 10);
+  assert.equal(collapsed.pick.ship.shipId, 1);
+  assert.match(drawDivision(members, catalog, { tiers: [10] }, {}, rules, options, first).message, /原阵容/);
+});

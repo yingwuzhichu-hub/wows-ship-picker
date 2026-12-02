@@ -1,4 +1,4 @@
-import { preferencesFor, shipIdsFor, TIERS } from './picker-engine.mjs';
+import { MIXED_TIER, preferencesFor, shipIdsFor, TIERS } from './picker-engine.mjs';
 
 export const DEMO_IDS = ['demo-xiaoying', 'demo-liuzong'];
 
@@ -45,7 +45,7 @@ export function filtersFor(value = {}) {
 
 export function newPlayer(accountId, fields) {
   return {
-    accountId, portShipIds: [], shipBattles: {}, manualAddIds: [],
+    accountId, portShipIds: [], shipBattles: {}, shipStats: {}, manualAddIds: [],
     blacklistIds: [], soldShipIds: [], drawCounts: {}, roundCounter: 0,
     ...fields,
   };
@@ -108,6 +108,20 @@ function sampleDemo(ships, index, demoCatalog) {
   return [...picks].slice(0, 54);
 }
 
+const SNAPSHOT_FIELDS = ['pvpBattles', 'wins', 'damage'];
+const SHIP_STAT_FIELDS = [...SNAPSHOT_FIELDS, 'frags', 'survived'];
+const RESULTS = [null, 'win', 'loss'];
+const SORTIE_MODES = ['solo', 'division'];
+const validCount = value => Number.isSafeInteger(value) && value >= 0;
+
+function readStats(value, keys) {
+  object(value);
+  return Object.fromEntries(keys.map(key => {
+    assert(validCount(value[key]), '备份内的随机战绩无效');
+    return [key, value[key]];
+  }));
+}
+
 export function importBackup(state, input, uuid = () => crypto.randomUUID()) {
   object(input);
   assert(input.version === 1 && Array.isArray(input.players), '请选择本抽船器导出的 JSON 备份');
@@ -132,6 +146,10 @@ export function importBackup(state, input, uuid = () => crypto.randomUUID()) {
       assert(Number.isSafeInteger(battles) && battles >= 0, '备份内的战绩场数无效');
       return [shipId(key), battles];
     }));
+    if (Object.hasOwn(raw, 'shipStats')) {
+      fields.shipStats = Object.fromEntries(Object.entries(object(raw.shipStats)).map(([key, stats]) =>
+        [shipId(key), readStats(stats, SHIP_STAT_FIELDS)]));
+    }
     if (old?.syncMode === 'port' && fields.syncMode !== 'port') {
       fields.syncMode = 'port';
       fields.portShipIds = old.portShipIds;
@@ -144,7 +162,16 @@ export function importBackup(state, input, uuid = () => crypto.randomUUID()) {
     const id = accountId(object(entry).accountId);
     assert(imported.has(id) && Number.isSafeInteger(entry.round) && entry.round > 0 &&
       typeof entry.at === 'string' && !Number.isNaN(Date.parse(entry.at)), '备份内的出击记录无效');
-    state.history.push({ entryId: uuid(), accountId: id, shipId: shipId(entry.shipId), at: entry.at, round: entry.round });
+    const { result = null, mode = 'solo', groupId = null, battleDamage = null, statsSnapshot = null, tier } = entry;
+    assert(RESULTS.includes(result) && SORTIE_MODES.includes(mode) &&
+      (groupId === null || typeof groupId === 'string' && /^[a-z\d_-]{1,80}$/i.test(groupId)) &&
+      (battleDamage === null || validCount(battleDamage)) &&
+      (tier === undefined || TIERS.includes(tier) || tier === MIXED_TIER), '备份内的出击战绩无效');
+    state.history.push({
+      entryId: uuid(), accountId: id, shipId: shipId(entry.shipId), at: entry.at, round: entry.round,
+      result, mode, groupId, battleDamage, statsSnapshot: statsSnapshot === null ? null : readStats(statsSnapshot, SNAPSHOT_FIELDS),
+      ...(tier !== undefined && { tier }),
+    });
   }
   state.history.sort((a, b) => b.at.localeCompare(a.at) || b.round - a.round);
   for (const player of state.players.filter(item => imported.has(item.accountId))) rebuildCounts(player, state.history);
@@ -153,28 +180,43 @@ export function importBackup(state, input, uuid = () => crypto.randomUUID()) {
 }
 
 export function confirmSortie(state, input, catalog, uuid = () => crypto.randomUUID()) {
-  const picks = Array.isArray(input) ? input : object(input).picks;
-  const requestId = Array.isArray(input) ? null : input.requestId;
+  const { picks, requestId, mode: inputMode, tier } = Array.isArray(input) ? { picks: input } : object(input);
   assert(requestId == null || typeof requestId === 'string' && /^[a-z\d-]{16,80}$/i.test(requestId), '出击编号无效');
   assert(Array.isArray(picks) && picks.length >= 1 && picks.length <= 5, '请选择 1–5 艘战舰确认出击');
+  const mode = inputMode ?? (picks.length > 1 ? 'division' : 'solo');
+  assert(SORTIE_MODES.includes(mode), '出击模式无效');
   const rows = picks.map(pick => ({ accountId: accountId(object(pick).accountId), shipId: shipId(pick.shipId) }));
   assert(new Set(rows.map(row => row.accountId)).size === rows.length, '每位玩家只能确认一艘战舰');
   const players = rows.map(row => findPlayer(state, row.accountId));
   const previous = requestId && state.history.filter(entry => entry.requestId === requestId);
   if (previous?.length) {
-    assert(previous.every(entry => rows.some(row => row.accountId === entry.accountId && row.shipId === entry.shipId)), '出击编号已被其他阵容使用', 409);
+    assert(previous.length === rows.length &&
+      previous.every(entry => rows.some(row => row.accountId === entry.accountId && row.shipId === entry.shipId)), '出击编号已被其他阵容使用', 409);
     return { players: players.map(publicPlayer), entries: previous };
   }
-  const known = new Set(catalog.map(ship => ship.shipId));
+  const known = new Map(catalog.map(ship => [ship.shipId, ship.tier]));
+  for (const [i, { shipId: sid }] of rows.entries()) {
+    const player = players[i];
+    assert(known.has(sid) && shipIdsFor(player).has(String(sid)) &&
+      !player.blacklistIds.includes(sid) && !player.soldShipIds.includes(sid), '阵容中的战舰已不可用，请重抽', 409);
+  }
+  if (tier !== undefined) {
+    const allowed = tier === MIXED_TIER ? [10, 11] : TIERS.filter(value => value === tier);
+    assert(mode === 'division' && rows.every(row => allowed.includes(known.get(row.shipId))), '分舰队档位无效');
+  }
+  const groupId = uuid();
   const at = new Date().toISOString();
   const entries = rows.map((row, i) => {
     const player = players[i];
     const sid = row.shipId;
-    assert(known.has(sid) && shipIdsFor(player).has(String(sid)) &&
-      !player.blacklistIds.includes(sid) && !player.soldShipIds.includes(sid), '阵容中的战舰已不可用，请重抽', 409);
     const round = ++player.roundCounter;
     player.drawCounts[sid] = { recentCount: (player.drawCounts[sid]?.recentCount ?? 0) + 1, lastRound: round };
-    return { ...row, entryId: uuid(), at, round, ...(requestId && { requestId }) };
+    const stats = player.shipStats?.[sid];
+    const statsSnapshot = stats ? { pvpBattles: stats.pvpBattles, wins: stats.wins, damage: stats.damage } : null;
+    return {
+      ...row, entryId: uuid(), at, round, mode, groupId, statsSnapshot, result: null, battleDamage: null,
+      ...(tier !== undefined && { tier }), ...(requestId && { requestId }),
+    };
   });
   state.history.unshift(...entries);
   return { players: players.map(publicPlayer), entries };
@@ -183,13 +225,23 @@ export function confirmSortie(state, input, catalog, uuid = () => crypto.randomU
 export function loadDemoPlayers(state, catalog, demoCatalog) {
   return DEMO_IDS.map((id, index) => {
     const previous = state.players.find(player => player.accountId === id);
-    if (previous) return previous;
-    const ships = sampleDemo(catalog, index, demoCatalog);
-    return savePlayer(state, id, {
+    const ships = previous?.portShipIds ?? sampleDemo(catalog, index, demoCatalog).map(ship => ship.shipId);
+    const player = previous ?? savePlayer(state, id, {
       nickname: ['演示·小英舰队', '演示·刘总舰队'][index], syncMode: 'demo', syncedAt: new Date().toISOString(),
-      portShipIds: ships.map(ship => ship.shipId),
-      shipBattles: Object.fromEntries(ships.map((ship, i) => [ship.shipId, (i * 19 + index * 7) % 87])),
+      portShipIds: ships,
+      shipBattles: Object.fromEntries(ships.map((sid, i) => [sid, (i * 19 + index * 7) % 87])),
     });
+    if (!Object.keys(player.shipStats ?? {}).length) {
+      player.shipStats = Object.fromEntries(ships.map((sid, i) => {
+        const pvpBattles = Math.floor((player.shipBattles[sid] ?? 0) * 0.9);
+        const wins = Math.round(pvpBattles * (0.44 + (i % 19) * 0.01));
+        return [sid, {
+          pvpBattles, wins, damage: pvpBattles * (27000 + (i % 23) * 3800),
+          frags: Math.round(pvpBattles * (0.53 + (i % 12) * 0.08)), survived: Math.floor(pvpBattles * 0.38),
+        }];
+      }));
+    }
+    return player;
   });
 }
 
@@ -225,6 +277,57 @@ export function undoSortie(state, entryId) {
   const player = findPlayer(state, entry.accountId);
   rebuildCounts(player, state.history);
   return publicPlayer(player);
+}
+
+export function setSortieResult(state, entryId, result, applyGroup = false) {
+  assert(RESULTS.includes(result) && typeof applyGroup === 'boolean', '出击胜负标记无效');
+  const entry = state.history.find(item => item.entryId === entryId);
+  assert(entry, '找不到该出击记录', 404);
+  const entries = applyGroup && entry.groupId ? state.history.filter(item => item.groupId === entry.groupId) : [entry];
+  for (const item of entries) item.result = result;
+  return entries;
+}
+
+export function undoSortieGroup(state, groupId) {
+  const entries = state.history.filter(entry => entry.groupId === groupId && entry.mode === 'division');
+  assert(entries.length, '找不到该分舰队出击记录', 404);
+  state.history = state.history.filter(entry => !entries.includes(entry));
+  return [...new Set(entries.map(entry => entry.accountId))].map(id => {
+    const player = findPlayer(state, id);
+    rebuildCounts(player, state.history);
+    return publicPlayer(player);
+  });
+}
+
+export function reconcilePlayerStats(state, playerId, latestShipStats = {}) {
+  const checked = new Set();
+  const groups = new Map();
+  for (const entry of state.history) {
+    if (entry.mode === 'division' && entry.groupId) {
+      if (!groups.has(entry.groupId)) groups.set(entry.groupId, []);
+      groups.get(entry.groupId).push(entry);
+    }
+  }
+  let count = 0;
+  for (const entry of state.history) {
+    const { accountId, shipId, statsSnapshot: base } = entry;
+    const latest = latestShipStats[shipId];
+    if (accountId !== playerId || !base || !latest || checked.has(shipId)) continue;
+    if (latest.pvpBattles - base.pvpBattles !== 1) continue;
+    // One WG battle can settle only the latest sortie with this baseline.
+    checked.add(shipId);
+    if (entry.result != null || entry.battleDamage != null) continue;
+    const wins = latest.wins - base.wins;
+    if (wins !== 0 && wins !== 1) continue;
+    entry.result = wins ? 'win' : 'loss';
+    const damage = latest.damage - base.damage;
+    if (validCount(damage)) entry.battleDamage = damage;
+    for (const teammate of entry.mode === 'division' ? groups.get(entry.groupId) ?? [] : []) {
+      if (teammate.result == null) teammate.result = entry.result;
+    }
+    count++;
+  }
+  return count;
 }
 
 const SHARE_LISTS = ['soldShipIds', 'blacklistIds', 'manualAddIds'];
@@ -273,6 +376,7 @@ export function mergeSharedMembers(state, results) {
     for (const key of SHARE_LISTS) player[key] = [...new Set([...player[key], ...member[key]])];
     if (stats) {
       player.shipBattles = { ...player.shipBattles, ...stats.shipBattles };
+      player.shipStats = { ...player.shipStats, ...stats.shipStats };
       if (player.syncMode === 'stats') {
         player.portShipIds = [...new Set([...player.portShipIds, ...stats.portShipIds])];
         player.syncedAt = new Date().toISOString();

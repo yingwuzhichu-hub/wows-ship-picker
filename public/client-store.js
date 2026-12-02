@@ -1,8 +1,8 @@
 import { DEFAULT_PREFERENCES, drawDivision, drawSolo, preferencesFor } from './picker-engine.mjs';
 import {
   accountId, assert, collectSharedStats, confirmSortie, filtersFor, findPlayer, importBackup,
-  loadDemoPlayers, mergeSharedMembers, nicknameFor, patchPlayerShip, publicPlayer, resetWeights,
-  savePlayer, sharePayload, undoSortie, withDemoCatalog,
+  loadDemoPlayers, mergeSharedMembers, nicknameFor, object, patchPlayerShip, publicPlayer, reconcilePlayerStats, resetWeights,
+  savePlayer, setSortieResult, sharePayload, undoSortie, undoSortieGroup, withDemoCatalog,
 } from './player-state.mjs';
 
 const STATE_KEY = 'wows-ship-picker:v1';
@@ -114,25 +114,31 @@ export function createClientStore(config, request = requestJson) {
     return refreshPending;
   }
 
-  function playerStats(id) { return request(`/api/wg/player-ships?accountId=${encodeURIComponent(id)}`); }
+  function playerStats(id, refresh = false) {
+    return request(`/api/wg/player-ships?accountId=${encodeURIComponent(id)}${refresh ? '&refresh=1' : ''}`);
+  }
 
   async function syncPlayer(id, nickname) {
     assert(/^\d{1,15}$/.test(id), '玩家 ID 无效');
-    const { portShipIds, shipBattles } = await playerStats(id);
+    const refresh = nickname === undefined;
+    const { portShipIds, shipBattles, shipStats } = await playerStats(id, refresh);
     return update(draft => {
-      const player = nickname === undefined ? findPlayer(draft, id) : savePlayer(draft, id, { nickname });
-      return publicPlayer(Object.assign(player, {
+      const player = refresh ? findPlayer(draft, id) : savePlayer(draft, id, { nickname });
+      const reconciledCount = refresh ? reconcilePlayerStats(draft, id, shipStats) : 0;
+      Object.assign(player, {
         portShipIds: [...new Set([...player.portShipIds, ...portShipIds])],
         shipBattles: { ...player.shipBattles, ...shipBattles },
+        shipStats: { ...player.shipStats, ...shipStats },
         syncMode: 'stats', syncedAt: new Date().toISOString(),
-      }));
+      });
+      return { player: publicPlayer(player), reconciledCount };
     });
   }
 
   const operations = {
     'GET /api/bootstrap': () => {
       const { players, preferences, history } = currentState();
-      return { config, encyclopedia: catalogInfo(), players: players.map(publicPlayer), preferences, history: history.slice(0, 120) };
+      return { config, encyclopedia: catalogInfo(), players: players.map(publicPlayer), preferences, history };
     },
     'GET /api/encyclopedia': () => loadCatalog(false),
     'POST /api/encyclopedia/refresh': () => loadCatalog(true),
@@ -145,7 +151,7 @@ export function createClientStore(config, request = requestJson) {
       draft.players = draft.players.filter(player => !ids.has(player.accountId));
       draft.history = draft.history.filter(entry => !ids.has(entry.accountId));
     }),
-    'POST /api/players/import-nickname': async ({ accountId: id, nickname }) => ({ player: await syncPlayer(accountId(id), nicknameFor(nickname)) }),
+    'POST /api/players/import-nickname': ({ accountId: id, nickname }) => syncPlayer(accountId(id), nicknameFor(nickname)),
     'POST /api/players/import-share': async input => {
       const { members } = sharePayload(input);
       const results = await collectSharedStats(members, playerStats);
@@ -163,7 +169,7 @@ export function createClientStore(config, request = requestJson) {
       const members = input.members.map(({ accountId: id, types }) => ({ player: findPlayer(saved, id), types }));
       const result = drawDivision(members, ships(), filtersFor(input.filters),
         { ...saved.preferences, ...input.preferences }, input.rules, input);
-      assert(result.picks, result.message || '没有可以出击的同级阵容');
+      assert(result.picks, result.message || '没有可以出击的阵容');
       return result;
     },
     'POST /api/draw/confirm': input => update(draft => confirmSortie(draft, input, ships())),
@@ -182,6 +188,7 @@ export function createClientStore(config, request = requestJson) {
 
   async function api(path, method = 'GET', body, signal) {
     if (method === 'GET' && path.startsWith('/api/wg/')) return request(path, method, body, signal);
+    path = path.split('?')[0];
     const operation = operations[`${method} ${path}`];
     if (operation) return { ok: true, ...await operation(body) };
     const playerRoute = /^\/api\/players\/([^/]+)(?:\/(refresh|ships|reset-weights))?$/.exec(path);
@@ -189,7 +196,8 @@ export function createClientStore(config, request = requestJson) {
       const [, id, action] = playerRoute;
       if (method === 'POST' && action === 'refresh') {
         const player = findPlayer(currentState(), id);
-        return { ok: true, player: player.syncMode === 'demo' ? publicPlayer(player) : await syncPlayer(id) };
+        const result = player.syncMode === 'demo' ? { player: publicPlayer(player), reconciledCount: 0 } : await syncPlayer(id);
+        return { ok: true, ...result };
       }
       return { ok: true, ...await update(draft => {
         const player = findPlayer(draft, id);
@@ -205,9 +213,20 @@ export function createClientStore(config, request = requestJson) {
         return { player: resetWeights(draft, player) };
       }) };
     }
-    if (method === 'DELETE' && path.startsWith('/api/history/')) {
-      const entryId = path.slice('/api/history/'.length);
-      return { ok: true, player: await update(draft => undoSortie(draft, entryId)) };
+    const historyGroup = /^\/api\/history\/group\/([^/]+)$/.exec(path);
+    if (method === 'DELETE' && historyGroup) {
+      return { ok: true, players: await update(draft => undoSortieGroup(draft, historyGroup[1])) };
+    }
+    const historyEntry = /^\/api\/history\/([^/]+)$/.exec(path);
+    if (historyEntry) {
+      const [, id] = historyEntry;
+      if (method === 'PATCH') {
+        const { result, applyGroup } = object(body);
+        return { ok: true, entries: await update(draft => setSortieResult(draft, id, result, applyGroup)) };
+      }
+      if (method === 'DELETE') {
+        return { ok: true, player: await update(draft => undoSortie(draft, id)) };
+      }
     }
     throw new Error('找不到这个操作');
   }

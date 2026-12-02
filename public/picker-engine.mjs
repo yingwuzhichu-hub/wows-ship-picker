@@ -1,5 +1,10 @@
 export const TIERS = Object.freeze(Array.from({ length: 11 }, (_, i) => i + 1));
 export const ROMAN = Object.freeze(['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', '★']);
+export const MIXED_TIER = '10-11';
+
+export function formatTier(tier, separator = ' / ') {
+  return tier === MIXED_TIER ? [ROMAN[10], ROMAN[11]].join(separator) : ROMAN[tier] ?? '–';
+}
 export const TYPES = Object.freeze({
   Destroyer: '驱逐舰', Cruiser: '巡洋舰', Battleship: '战列舰', AirCarrier: '航空母舰', Submarine: '潜艇',
 });
@@ -95,6 +100,7 @@ export function divisionRules(input = {}) {
     maxCV: input.maxCV === null ? Infinity : Number.isInteger(input.maxCV) && input.maxCV >= 0 ? input.maxCV : 1,
     maxSS: input.maxSS === null ? Infinity : Number.isInteger(input.maxSS) && input.maxSS >= 0 ? input.maxSS : 1,
     noDuplicateShip: input.noDuplicateShip === true,
+    mixTenAndSuper: input.mixTenAndSuper !== false,
   };
 }
 
@@ -134,11 +140,19 @@ function makeDivisionPlan(members, catalog, filters, inputPreferences, inputRule
     }),
   }));
   const groupsByTier = new Map();
-  for (const tier of TIERS.filter(value => tiers == null || tiers.includes(value))) {
-    const groups = pools.map(group => ({ ...group, ships: group.ships.filter(ship => ship.tier === tier) }));
-    if (canComplete(groups, [], rules)) groupsByTier.set(tier, groups);
+  const allowed = TIERS.filter(value => tiers == null || tiers.includes(value));
+  const mix = rules.mixTenAndSuper && allowed.includes(10) && allowed.includes(11);
+  const ranges = mix ? [...allowed.filter(tier => tier < 10).map(tier => [tier]), [10, 11]] : allowed.map(tier => [tier]);
+  let jointTier;
+  for (const range of ranges) {
+    const groups = pools.map(group => ({ ...group, ships: group.ships.filter(ship => range.includes(ship.tier)) }));
+    if (!canComplete(groups, [], rules)) continue;
+    const available = range.filter(tier => groups.some(group => group.ships.some(ship => ship.tier === tier)));
+    const tier = available.length === 2 ? MIXED_TIER : available[0];
+    if (range.length === 2) jointTier = tier;
+    groupsByTier.set(tier, { groups, tiers: available });
   }
-  return { groupsByTier, preferences, rules };
+  return { groupsByTier, jointTier, preferences, rules };
 }
 
 export function commonTiers(members, catalog, filters = {}, preferences, rules) {
@@ -161,9 +175,11 @@ export function drawDivision(members, catalog, filters = {}, preferences, inputR
   const response = { availableCommonTiers };
   if (!availableCommonTiers.length) return { ...response, message: '当前编组和规则下没有可共抽的等级' };
   const reroll = options.rerollMemberId != null;
-  const tier = reroll ? options.lockedTier : availableCommonTiers[Math.floor(rng() * availableCommonTiers.length)];
-  const groups = plan.groupsByTier.get(tier);
-  if (!groups) return { ...response, message: '原阵容的等级已不符合当前筛选，请全队重抽' };
+  const lockedTier = options.lockedTier === MIXED_TIER ? plan.jointTier : options.lockedTier;
+  const tier = reroll ? lockedTier : availableCommonTiers[Math.floor(rng() * availableCommonTiers.length)];
+  const range = plan.groupsByTier.get(tier);
+  if (!range) return { ...response, message: '原阵容的等级已不符合当前筛选，请全队重抽' };
+  const { groups, tiers } = range;
   const { rules } = plan;
 
   if (reroll) {
@@ -178,11 +194,11 @@ export function drawDivision(members, catalog, filters = {}, preferences, inputR
       otherShips.push(locked);
     }
     const eligible = group.ships.filter(ship => fits(ship, otherShips, rules));
-    if (!eligible.length) return { ...response, message: '这位队友没有符合阵容规则的同级战舰' };
+    if (!eligible.length) return { ...response, message: '这位队友在当前档位没有符合阵容规则的战舰' };
     const previous = lockedByMember.get(String(group.player.accountId));
     const alternatives = eligible.filter(ship => ship.shipId !== previous);
     const pick = pickFor(group, alternatives.length ? alternatives : eligible, plan.preferences, rng);
-    return { ...response, tier, pick, picks: [pick] };
+    return { ...response, tier, tiers, pick, picks: [pick] };
   }
 
   const picks = [];
@@ -196,5 +212,5 @@ export function drawDivision(members, catalog, filters = {}, preferences, inputR
     picks.push(pick);
     assigned.push(pick.ship);
   }
-  return { ...response, tier, picks };
+  return { ...response, tier, tiers, picks };
 }
